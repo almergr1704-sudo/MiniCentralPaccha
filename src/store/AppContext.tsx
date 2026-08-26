@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { AppState, Client, Consumption, Transaction, Meeting, ClientType, Fine, AuditLog, Committee, CommitteeMember, Trabajador, PagoSueldo } from './types';
-import { normalizeSupplyCode, getExonerationClassification, getMonthFollowing, getMonthOf } from '../lib/utils';
+import { normalizeSupplyCode, getExonerationClassification, getMonthFollowing, getMonthOf, normalizarNombreApellido } from '../lib/utils';
 import { 
   collection, 
   doc, 
@@ -193,6 +193,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         const items = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() } as any));
+
+        // Normalize loaded entity names in state
+        if (colName === 'clients') {
+          items.forEach((c: any) => {
+            if (c.nombres) c.nombres = normalizarNombreApellido(c.nombres);
+            if (c.apellidos) c.apellidos = normalizarNombreApellido(c.apellidos);
+            if (c.nombre) c.nombre = normalizarNombreApellido(c.nombre);
+          });
+        } else if (colName === 'trabajadores') {
+          items.forEach((t: any) => {
+            if (t.nombres) t.nombres = normalizarNombreApellido(t.nombres);
+            if (t.apellidos) t.apellidos = normalizarNombreApellido(t.apellidos);
+          });
+        } else if (colName === 'admins') {
+          items.forEach((a: any) => {
+            if (a.nombres) a.nombres = normalizarNombreApellido(a.nombres);
+            if (a.apellidos) a.apellidos = normalizarNombreApellido(a.apellidos);
+          });
+        } else if (colName === 'comites') {
+          items.forEach((com: any) => {
+            ['presidente', 'secretario', 'tesorero', 'fiscalizador', 'vocal'].forEach(r => {
+              if (com[r]?.nombreCompleto) {
+                com[r].nombreCompleto = normalizarNombreApellido(com[r].nombreCompleto);
+              }
+            });
+          });
+        } else if (colName === 'pagosSueldos') {
+          items.forEach((p: any) => {
+            if (p.trabajadorNombreCompleto) {
+              p.trabajadorNombreCompleto = normalizarNombreApellido(p.trabajadorNombreCompleto);
+            }
+          });
+        }
 
         // Automatic one-time migration and admin reconfiguration for the system
         if (colName === 'admins') {
@@ -523,9 +556,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
+    const adminUpdates = { ...updates };
+    if (adminUpdates.nombres !== undefined) {
+      adminUpdates.nombres = normalizarNombreApellido(adminUpdates.nombres);
+    }
+    if (adminUpdates.apellidos !== undefined) {
+      adminUpdates.apellidos = normalizarNombreApellido(adminUpdates.apellidos);
+    }
+
     const adminDoc = doc(db, 'admins', id);
     await updateDoc(adminDoc, {
-      ...updates,
+      ...adminUpdates,
       updatedAt: new Date().toISOString(),
       updatedBy: user?.email || 'Unknown'
     });
@@ -557,9 +598,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     }
 
+    const cleanNombres = normalizarNombreApellido(admin.nombres);
+    const cleanApellidos = normalizarNombreApellido(admin.apellidos);
+
     const newId = `admin_${generateId()}`;
     const newAdmin = {
       ...admin,
+      nombres: cleanNombres,
+      apellidos: cleanApellidos,
       id: newId,
       estado: 'ACTIVO',
       createdAt: new Date().toISOString(),
@@ -650,9 +696,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
      }
     }
 
+    const cleanNombres = normalizarNombreApellido(client.nombres);
+    const cleanApellidos = normalizarNombreApellido(client.apellidos);
+    const cleanNombre = client.nombre ? normalizarNombreApellido(client.nombre) : `${cleanNombres} ${cleanApellidos}`.trim();
+
     const newId = generateId();
     const newClient: Client = {
       ...client,
+      nombres: cleanNombres,
+      apellidos: cleanApellidos,
+      nombre: cleanNombre,
       codigoSuministro: client.codigoSuministro ? normalizeSupplyCode(client.codigoSuministro) : undefined,
       suministros: client.suministros?.map(normalizeSupplyCode),
       id: newId,
@@ -719,16 +772,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
        }
     }
 
-    if (updates.codigoSuministro !== undefined) {
-       updates.codigoSuministro = updates.codigoSuministro ? normalizeSupplyCode(updates.codigoSuministro) : '';
+    const clientUpdates = { ...updates };
+    if (clientUpdates.nombres !== undefined) {
+      clientUpdates.nombres = normalizarNombreApellido(clientUpdates.nombres);
     }
-    if (updates.suministros !== undefined) {
-       updates.suministros = updates.suministros.map(s => normalizeSupplyCode(s));
+    if (clientUpdates.apellidos !== undefined) {
+      clientUpdates.apellidos = normalizarNombreApellido(clientUpdates.apellidos);
+    }
+    if (clientUpdates.nombre !== undefined) {
+      clientUpdates.nombre = normalizarNombreApellido(clientUpdates.nombre);
+    }
+
+    if (clientUpdates.codigoSuministro !== undefined) {
+       clientUpdates.codigoSuministro = clientUpdates.codigoSuministro ? normalizeSupplyCode(clientUpdates.codigoSuministro) : '';
+    }
+    if (clientUpdates.suministros !== undefined) {
+       clientUpdates.suministros = clientUpdates.suministros.map(s => normalizeSupplyCode(s));
     }
 
     const clientDoc = doc(db, 'clients', id);
     await updateDoc(clientDoc, cleanUndefinedKeys({
-      ...updates,
+      ...clientUpdates,
       updatedBy: user?.email || 'Unknown'
     }));
     addAuditLog('ACTUALIZAR', 'SOCIOS', `Actualizó socio/usuario: ${id}`);
@@ -1087,8 +1151,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           estado: 'ACTIVO'
         };
       } else {
-        const firstName = client.nombres || '';
-        const lastName = client.apellidos || '';
+        const firstName = normalizarNombreApellido(client.nombres || '');
+        const lastName = normalizarNombreApellido(client.apellidos || '');
         const usernameBase = (firstName.charAt(0) + (lastName.split(' ')[0] || '')).toLowerCase().replace(/[^a-z0-9]/g, '');
         
         let finalUsername = usernameBase;
@@ -1223,9 +1287,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       throw new Error(`Ya existe un comité registrado para el período de elección "${committee.nombrePeriodo}".`);
     }
 
+    const cleanMember = (m: CommitteeMember | undefined) => m ? ({ ...m, nombreCompleto: normalizarNombreApellido(m.nombreCompleto) }) : m;
+    const cleanCommittee = {
+      ...committee,
+      presidente: cleanMember(committee.presidente)!,
+      secretario: cleanMember(committee.secretario)!,
+      tesorero: cleanMember(committee.tesorero)!,
+      fiscalizador: cleanMember(committee.fiscalizador)!,
+      vocal: cleanMember(committee.vocal)
+    };
+
     const id = generateId();
     const newComite: Committee = {
-      ...committee,
+      ...cleanCommittee,
       id,
       createdAt: new Date().toISOString(),
       createdBy: user?.email || 'Unknown'
@@ -1270,7 +1344,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const targetComite = state.comites.find(c => c.id === id);
     if (!targetComite) return;
 
-    const mergedComite = { ...targetComite, ...updates };
+    const cleanMember = (m: CommitteeMember | undefined) => m ? ({ ...m, nombreCompleto: normalizarNombreApellido(m.nombreCompleto) }) : m;
+    const cleanUpdates = { ...updates };
+    if (cleanUpdates.presidente) cleanUpdates.presidente = cleanMember(cleanUpdates.presidente)!;
+    if (cleanUpdates.secretario) cleanUpdates.secretario = cleanMember(cleanUpdates.secretario)!;
+    if (cleanUpdates.tesorero) cleanUpdates.tesorero = cleanMember(cleanUpdates.tesorero)!;
+    if (cleanUpdates.fiscalizador) cleanUpdates.fiscalizador = cleanMember(cleanUpdates.fiscalizador)!;
+    if (cleanUpdates.vocal !== undefined) cleanUpdates.vocal = cleanMember(cleanUpdates.vocal);
+
+    const mergedComite = { ...targetComite, ...cleanUpdates };
     batch.set(doc(db, 'comites', id), mergedComite);
 
     let updatedAdmins = [...state.admins];
@@ -1367,9 +1449,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       throw new Error('El sueldo mensual debe ser mayor a cero.');
     }
 
+    const cleanNombres = normalizarNombreApellido(trabajador.nombres);
+    const cleanApellidos = normalizarNombreApellido(trabajador.apellidos);
+
     const newId = `TRAB-${Date.now()}`;
     const nTrabajador: Trabajador = {
       ...trabajador,
+      nombres: cleanNombres,
+      apellidos: cleanApellidos,
       id: newId,
       fechaRegistro: new Date().toISOString(),
       createdBy: user?.email || 'Admin'
@@ -1399,8 +1486,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       throw new Error('El sueldo mensual debe ser mayor a cero.');
     }
 
+    const trabUpdates = { ...updates };
+    if (trabUpdates.nombres !== undefined) {
+      trabUpdates.nombres = normalizarNombreApellido(trabUpdates.nombres);
+    }
+    if (trabUpdates.apellidos !== undefined) {
+      trabUpdates.apellidos = normalizarNombreApellido(trabUpdates.apellidos);
+    }
+
     await updateDoc(doc(db, 'trabajadores', id), cleanUndefinedKeys({
-      ...updates,
+      ...trabUpdates,
       updatedBy: user?.email || 'Unknown'
     }));
     addAuditLog('ACTUALIZAR', 'SISTEMA', `Actualizó información del trabajador ID: ${id}`);
@@ -1430,10 +1525,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // Atomic continuous sequence
     const compNo = await getNextSequenceNumber('S');
+    const cleanWorkerName = normalizarNombreApellido(pago.trabajadorNombreCompleto);
 
     const newId = `PAG-${Date.now()}`;
     const nPago: PagoSueldo = {
       ...pago,
+      trabajadorNombreCompleto: cleanWorkerName,
       id: newId,
       fechaPago: new Date().toISOString(),
       comprobante: compNo,
@@ -1447,8 +1544,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       categoria: 'SUELDOS',
       monto: Number(pago.monto),
       fecha: new Date().toISOString(),
-      descripcion: pago.observaciones || `PAGO DE SUELDO - MES: ${pago.mesPagado} - TRABAJADOR: ${pago.trabajadorNombreCompleto}`,
-      destinatario: pago.trabajadorNombreCompleto,
+      descripcion: pago.observaciones || `PAGO DE SUELDO - MES: ${pago.mesPagado} - TRABAJADOR: ${cleanWorkerName}`,
+      destinatario: cleanWorkerName,
       createdBy: user?.email || 'Admin',
       comprobante: compNo,
       metodoPago: 'EFECTIVO'
@@ -1460,7 +1557,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     await batch.commit();
 
-    addAuditLog('CREAR', 'FINANZAS', `Registró pago de sueldo a: ${pago.trabajadorNombreCompleto} por el mes ${pago.mesPagado}`);
+    addAuditLog('CREAR', 'FINANZAS', `Registró pago de sueldo a: ${cleanWorkerName} por el mes ${pago.mesPagado}`);
     return nPago;
   };
 

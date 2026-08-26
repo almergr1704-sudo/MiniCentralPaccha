@@ -21,6 +21,40 @@ export function normalizeSearchText(text: string): string {
     .trim();
 }
 
+/**
+ * Normaliza nombres y apellidos asegurando que la primera letra de cada palabra
+ * esté en MAYÚSCULA y el resto en minúscula, eliminando espacios redundantes
+ * y respetando caracteres en español (tildes, diéresis, ñ).
+ *
+ * Ejemplos:
+ * "JUAN PEREZ GARCIA" -> "Juan Perez Garcia"
+ * "juan perez garcia" -> "Juan Perez Garcia"
+ * "jUaN pErEz GaRcIa" -> "Juan Perez Garcia"
+ * "  JUAN   PEREZ   GARCIA  " -> "Juan Perez Garcia"
+ * "MARIA ELENA LOPEZ" -> "Maria Elena Lopez"
+ */
+export function normalizarNombreApellido(texto: string | null | undefined): string {
+  if (!texto || typeof texto !== 'string') return '';
+  const clean = texto.trim().replace(/\s+/g, ' ');
+  if (!clean) return '';
+
+  return clean
+    .split(' ')
+    .map(word => {
+      if (!word) return '';
+      // Support hyphenated names/surnames (e.g. Pérez-Galdós)
+      return word
+        .split('-')
+        .map(subWord => {
+          if (!subWord) return '';
+          const lower = subWord.toLocaleLowerCase('es-PE');
+          return lower.charAt(0).toLocaleUpperCase('es-PE') + lower.slice(1);
+        })
+        .join('-');
+    })
+    .join(' ');
+}
+
 export function normalizeSupplyCode(s: string): string {
   let trimmed = s.trim().toUpperCase();
   if (!trimmed) return "";
