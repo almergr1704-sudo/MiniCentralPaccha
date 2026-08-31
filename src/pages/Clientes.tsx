@@ -1,6 +1,6 @@
 import React, { useState, useRef, useMemo, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { Plus, Search, User, Filter, Upload, Download, FileWarning, AlertCircle, FileText, X } from 'lucide-react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Plus, Search, User, Filter, Upload, Download, FileWarning, AlertCircle, FileText, X, PlusCircle } from 'lucide-react';
 import { useAppContext } from '../store/AppContext';
 import { Button, Card, CardContent, Badge, Pagination, ImportSummaryModal } from '../components/ui';
 import { useConfirm } from '../components/ui/ConfirmDialog';
@@ -10,6 +10,7 @@ import * as XLSX from 'xlsx';
 import { toast } from 'react-hot-toast';
 import { generateGeneralPaymentReceiptPDF } from '../lib/receipts';
 import { ClientFormFields } from '../components/ClientFormFields';
+import { NuevaVentaModal } from '../components/NuevaVentaModal';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { format } from 'date-fns';
@@ -17,8 +18,20 @@ import { useFormPristine } from '../hooks/useFormPristine';
 
 export default function Clientes() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { confirm } = useConfirm();
   const { clients, addClient, updateClient, transferSupply, markSupplyAsSocio, suppliesInfo, settings, consumptions, fines, addTransaction, userRole, meetings } = useAppContext();
+
+  const [isNuevaVentaOpen, setIsNuevaVentaOpen] = useState(false);
+
+  useEffect(() => {
+    if (searchParams.get('nuevaVenta') === 'true' || searchParams.get('nuevaVenta') === '1') {
+      setIsNuevaVentaOpen(true);
+      const newParams = new URLSearchParams(searchParams);
+      newParams.delete('nuevaVenta');
+      setSearchParams(newParams, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
 
   // Summary modal state for bulk operations
   const [importSummary, setImportSummary] = useState<{
@@ -928,9 +941,12 @@ export default function Clientes() {
                 <Upload className="-ml-1 mr-2 h-5 w-5" aria-hidden="true" />
                 Importar Excel
               </Button>
-              <Button onClick={openCreateModal}>
+              <Button 
+                onClick={() => setIsNuevaVentaOpen(true)}
+                className="bg-blue-600 hover:bg-blue-700 text-white shadow-lg shadow-blue-900/20"
+              >
                 <Plus className="-ml-1 mr-2 h-5 w-5" aria-hidden="true" />
-                Nuevo Registro
+                Nueva Venta
               </Button>
             </>
           )}
@@ -1784,6 +1800,12 @@ export default function Clientes() {
           </div>
         </div>
       )}
+
+      {/* Nueva Venta Modal */}
+      <NuevaVentaModal
+        isOpen={isNuevaVentaOpen}
+        onClose={() => setIsNuevaVentaOpen(false)}
+      />
 
       {/* Grouped Notifications Summary Modal for Bulk Import */}
       <ImportSummaryModal

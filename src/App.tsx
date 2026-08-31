@@ -8,7 +8,6 @@ import { ConfirmProvider } from './components/ui/ConfirmDialog';
 import Dashboard from './pages/Dashboard';
 import Clientes from './pages/Clientes';
 import Trabajadores from './pages/Trabajadores';
-import VentaServicios from './pages/VentaServicios';
 import Consumo from './pages/Consumo';
 import Finanzas from './pages/Finanzas';
 import Reuniones from './pages/Reuniones';
@@ -103,7 +102,8 @@ export default function App() {
               <Route index element={<RoleGuard allowedRoles={['ADMIN', 'TESORERO', 'FISCALIZADOR']}><Dashboard /></RoleGuard>} />
               <Route path="clientes" element={<RoleGuard allowedRoles={['ADMIN', 'TESORERO', 'FISCALIZADOR']}><Clientes /></RoleGuard>} />
               <Route path="trabajadores" element={<RoleGuard allowedRoles={['ADMIN', 'TESORERO', 'FISCALIZADOR']}><Trabajadores /></RoleGuard>} />
-              <Route path="servicios" element={<RoleGuard allowedRoles={['ADMIN', 'TESORERO', 'FISCALIZADOR']}><VentaServicios /></RoleGuard>} />
+              <Route path="servicios" element={<RoleGuard allowedRoles={['ADMIN', 'TESORERO', 'FISCALIZADOR']}><Navigate to="/clientes?nuevaVenta=true" replace /></RoleGuard>} />
+              <Route path="ventas" element={<RoleGuard allowedRoles={['ADMIN', 'TESORERO', 'FISCALIZADOR']}><Navigate to="/clientes?nuevaVenta=true" replace /></RoleGuard>} />
               <Route path="consumo" element={<RoleGuard allowedRoles={['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR']}><Consumo /></RoleGuard>} />
               <Route path="recibos" element={<RoleGuard allowedRoles={['ADMIN', 'TESORERO', 'FISCALIZADOR']}><RecibosRedirect /></RoleGuard>} />
               <Route path="finanzas" element={<RoleGuard allowedRoles={['ADMIN', 'TESORERO', 'FISCALIZADOR']}><Finanzas /></RoleGuard>} />

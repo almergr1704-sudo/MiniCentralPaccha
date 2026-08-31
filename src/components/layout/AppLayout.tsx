@@ -11,7 +11,6 @@ const baseNavigation = [
   { name: 'Dashboard', href: '/', icon: Home },
   { name: 'Socios & Usuarios', href: '/clientes', icon: Users },
   { name: 'Trabajadores de Planta', href: '/trabajadores', icon: Briefcase },
-  { name: 'Venta de Nuevo Servicio', href: '/servicios', icon: PlusCircle },
   { name: 'Consumo & Facturación', href: '/consumo', icon: Zap },
   { name: 'Finanzas', href: '/finanzas', icon: DollarSign },
   { name: 'Reuniones', href: '/reuniones', icon: Calendar },
