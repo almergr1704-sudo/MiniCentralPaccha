@@ -11,7 +11,6 @@ import {
   Unsubscribe,
 } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
-import { z } from 'zod';
 import { db, handleFirestoreError, OperationType, storage } from '../lib/firebase';
 import {
   calculateKwhConsumption,
@@ -233,6 +232,7 @@ export async function registerConsumptionOnline(
       const [concurrentSnap, resumenSnap] = await Promise.all([
         tx.get(targetRef),
         readResumenSnapInTransaction(tx, input.mes),
+        assertMonthOpenInTransaction(tx, input.mes),
       ]);
       if (concurrentSnap.exists() && concurrentSnap.data().estadoPago !== 'ANULADO') {
         throw new Error(
@@ -306,7 +306,10 @@ export async function registerConsumptionOnline(
       };
     });
   } catch (error) {
-    if (error instanceof Error && error.message.includes('CONFLICTO:')) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('CONFLICTO:') || error.message.includes('CERRADO'))
+    ) {
       throw error;
     }
     handleFirestoreError(error, OperationType.WRITE, `consumptions/${targetDocId}`);
@@ -525,6 +528,7 @@ export async function editConsumptionReading(params: {
       const [snap, resumenSnap] = await Promise.all([
         tx.get(refDoc),
         readResumenSnapInTransaction(tx, params.consumption.mes),
+        assertMonthOpenInTransaction(tx, params.consumption.mes),
       ]);
       if (!snap.exists()) throw new Error('Lectura no encontrada.');
       const current = snap.data() as ConsumptionInput;
@@ -564,7 +568,15 @@ export async function editConsumptionReading(params: {
       writePreparedAuditInTransaction(tx, auditPayload);
     });
   } catch (error) {
-    if (error instanceof Error && error.message.includes('No se puede')) throw error;
+    if (
+      error instanceof Error &&
+      (error.message.includes('No se puede') ||
+        error.message.includes('PENDIENTE') ||
+        error.message.includes('no encontrada') ||
+        error.message.includes('CERRADO'))
+    ) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, `consumptions/${params.consumption.id}`);
   }
 }
@@ -612,9 +624,13 @@ export async function annulConsumptionReading(params: {
       const [snap, resumenSnap] = await Promise.all([
         tx.get(refDoc),
         readResumenSnapInTransaction(tx, params.consumption.mes),
+        assertMonthOpenInTransaction(tx, params.consumption.mes),
       ]);
       if (!snap.exists()) throw new Error('Registro no encontrado.');
       const current = snap.data() as ConsumptionInput;
+      if (current.estadoPago === 'ANULADO') {
+        throw new Error('Este recibo ya se encuentra anulado.');
+      }
       tx.update(refDoc, {
         estadoPago: 'ANULADO',
         saldo: 0,
@@ -630,6 +646,14 @@ export async function annulConsumptionReading(params: {
       writePreparedAuditInTransaction(tx, auditPayload);
     });
   } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('CERRADO') ||
+        error.message.includes('no encontrado') ||
+        error.message.includes('anulado'))
+    ) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, `consumptions/${params.consumption.id}`);
   }
 }

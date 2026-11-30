@@ -1,5 +1,4 @@
 import {
-  addDoc,
   collection,
   doc,
   getDoc,
@@ -7,14 +6,17 @@ import {
   onSnapshot,
   orderBy,
   query,
-  setDoc,
-  updateDoc,
+  writeBatch,
   Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { getLimaIsoTimestamp } from '../lib/timezone';
 import { CommitteeSchema, GlobalSettings, GlobalSettingsSchema, UserRole } from '../schemas';
-import { appendAuditLog } from './auditService';
+import {
+  getLatestAuditHash,
+  prepareAuditLogPayload,
+  writePreparedAuditInBatch,
+} from './auditService';
 import { z } from 'zod';
 
 export type CommitteeRecord = z.infer<typeof CommitteeSchema> & { id: string };
@@ -75,9 +77,9 @@ export async function saveGlobalSettings(
 ): Promise<void> {
   const validated = GlobalSettingsSchema.parse(settings);
   const previous = await fetchGlobalSettings();
-  try {
-    await setDoc(doc(db, 'settings', 'global'), validated);
-    await appendAuditLog({
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
       uid: actor.uid,
       rol: actor.role,
       usuarioEmail: actor.email,
@@ -86,7 +88,15 @@ export async function saveGlobalSettings(
       documentoAfectado: 'settings/global',
       valoresAntes: previous as unknown as Record<string, unknown>,
       valoresDespues: validated as unknown as Record<string, unknown>,
-    });
+    },
+    prevHash
+  );
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'settings', 'global'), validated);
+    writePreparedAuditInBatch(batch, auditPayload);
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'settings/global');
   }
@@ -138,9 +148,10 @@ export async function createCommittee(
     createdByUid: actor.uid,
     createdAt: getLimaIsoTimestamp(),
   });
-  try {
-    const ref = await addDoc(collection(db, 'comites'), payload);
-    await appendAuditLog({
+  const ref = doc(collection(db, 'comites'));
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
       uid: actor.uid,
       rol: actor.role,
       usuarioEmail: actor.email,
@@ -154,7 +165,15 @@ export async function createCommittee(
         fechaFin: payload.fechaFin,
         activo: payload.activo,
       },
-    });
+    },
+    prevHash
+  );
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(ref, payload);
+    writePreparedAuditInBatch(batch, auditPayload);
+    await batch.commit();
     return ref.id;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, 'comites');
@@ -166,9 +185,9 @@ export async function toggleCommitteeActive(
   activo: boolean,
   actor: { uid: string; role: UserRole; email?: string }
 ): Promise<void> {
-  try {
-    await updateDoc(doc(db, 'comites', committeeId), { activo });
-    await appendAuditLog({
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
       uid: actor.uid,
       rol: actor.role,
       usuarioEmail: actor.email,
@@ -177,7 +196,15 @@ export async function toggleCommitteeActive(
       documentoAfectado: `comites/${committeeId}`,
       valoresAntes: { activo: !activo },
       valoresDespues: { activo },
-    });
+    },
+    prevHash
+  );
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'comites', committeeId), { activo });
+    writePreparedAuditInBatch(batch, auditPayload);
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `comites/${committeeId}`);
   }

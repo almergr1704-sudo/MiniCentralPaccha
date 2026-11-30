@@ -1,6 +1,5 @@
 import React, { createContext, useContext, useState, ReactNode, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Button } from './index';
 import { AlertTriangle, CheckCircle, Info, XCircle, HelpCircle } from 'lucide-react';
 import { cn } from '../../lib/utils';
 

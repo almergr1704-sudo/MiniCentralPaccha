@@ -21,7 +21,8 @@ service firebase.storage {
 
     // Evidencias de lectura y documentos operativos
     match /evidencias/{allPaths=**} {
-      allow read: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR']);
+      allow get: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR']);
+      allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR']);
       allow create, update: if hasRole(['ADMIN', 'OPERATOR']) && isValidEvidenceFile();
       allow delete: if false;
     }

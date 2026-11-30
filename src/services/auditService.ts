@@ -329,9 +329,13 @@ export async function verifyAuditChain(
     });
 
     const hashMatches = expectedHash === actualHash;
-    // Note: if an operator without read access appended a record using GENESIS_HASH, or if we inspect a slice,
-    // track exact chain continuity against previous record's hash.
-    const chainContinuous = i === 0 ? true : actualPrevHash === expectedPrevHash;
+    // Roles without list permission on auditLogs (TESORERO, OPERATOR, SECRETARIO, VOCAL)
+    // start a local genesis segment when appending logs; still enforce strict SHA-256 content hash.
+    const isRestrictedSegmentOrigin =
+      actualPrevHash === GENESIS_HASH &&
+      !['ADMIN', 'FISCALIZADOR'].includes(entry.rol);
+    const chainContinuous =
+      i === 0 ? true : actualPrevHash === expectedPrevHash || isRestrictedSegmentOrigin;
 
     let valid = hashMatches && chainContinuous;
     let reason: string | undefined;

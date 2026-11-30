@@ -9,7 +9,11 @@ import {
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { getLimaIsoTimestamp, getLimaMonthString, getLimaYear } from '../lib/timezone';
 import { CounterSchema, CounterType } from '../schemas';
-import { appendAuditLog } from './auditService';
+import {
+  getLatestAuditHash,
+  prepareAuditLogPayload,
+  writePreparedAuditInTransaction,
+} from './auditService';
 import type { ActorInfo } from './clientsService';
 
 export interface CounterAllocationResult {
@@ -170,11 +174,12 @@ export async function initializeCounterAsAdmin(params: {
   const counterId = getCounterDocId(params.tipo, params.anio);
   const nowLima = getLimaIsoTimestamp();
 
-  let beforeCount: number | null = null;
+  const prevHash = await getLatestAuditHash();
   try {
-    const result = await runTransaction(db, async (tx) => {
+    return await runTransaction(db, async (tx) => {
       const ref = doc(db, 'counters', counterId);
       const snap = await tx.get(ref);
+      let beforeCount: number | null = null;
       if (snap.exists()) {
         const existingCount = Number(snap.data()?.currentCount ?? 0);
         beforeCount = existingCount;
@@ -192,22 +197,24 @@ export async function initializeCounterAsAdmin(params: {
         actualizadoEn: nowLima,
       });
 
+      const auditPayload = await prepareAuditLogPayload(
+        {
+          uid: params.actor.uid,
+          rol: params.actor.role,
+          usuarioEmail: params.actor.email,
+          accion: beforeCount === null ? 'CREAR' : 'ACTUALIZAR',
+          modulo: 'CONFIGURACION',
+          documentoAfectado: `counters/${counterId}`,
+          valoresAntes: beforeCount === null ? null : { currentCount: beforeCount },
+          valoresDespues: { currentCount: cleanCount },
+        },
+        prevHash
+      );
+
       tx.set(ref, payload);
+      writePreparedAuditInTransaction(tx, auditPayload);
       return { id: counterId, ...payload };
     });
-
-    await appendAuditLog({
-      uid: params.actor.uid,
-      rol: params.actor.role,
-      usuarioEmail: params.actor.email,
-      accion: beforeCount === null ? 'CREAR' : 'ACTUALIZAR',
-      modulo: 'CONFIGURACION',
-      documentoAfectado: `counters/${counterId}`,
-      valoresAntes: beforeCount === null ? null : { currentCount: beforeCount },
-      valoresDespues: { currentCount: cleanCount },
-    });
-
-    return result;
   } catch (error) {
     if (error instanceof Error && error.message.includes('No se puede reducir')) {
       throw error;

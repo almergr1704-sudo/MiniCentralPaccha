@@ -1,5 +1,4 @@
 import {
-  addDoc,
   collection,
   doc,
   getDocs,
@@ -7,8 +6,8 @@ import {
   orderBy,
   query,
   runTransaction,
-  updateDoc,
   where,
+  writeBatch,
   Unsubscribe,
 } from 'firebase/firestore';
 import { z } from 'zod';
@@ -17,9 +16,9 @@ import { getLimaDateParts, getLimaIsoTimestamp } from '../lib/timezone';
 import { buildUnjustifiedAbsenceFines } from '../lib/billing';
 import { AttendanceStatusEnum, FineSchema, MeetingSchema } from '../schemas';
 import {
-  appendAuditLog,
   getLatestAuditHash,
   prepareAuditLogPayload,
+  writePreparedAuditInBatch,
   writePreparedAuditInTransaction,
 } from './auditService';
 import {
@@ -105,9 +104,10 @@ export async function createMeeting(
     createdByUid: actor.uid,
   });
 
-  try {
-    const refDoc = await addDoc(collection(db, 'meetings'), payload);
-    await appendAuditLog({
+  const refDoc = doc(collection(db, 'meetings'));
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
       uid: actor.uid,
       rol: actor.role,
       usuarioEmail: actor.email,
@@ -120,7 +120,15 @@ export async function createMeeting(
         motivo: payload.motivo,
         invitados: payload.invitados,
       },
-    });
+    },
+    prevHash
+  );
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(refDoc, payload);
+    writePreparedAuditInBatch(batch, auditPayload);
+    await batch.commit();
     return refDoc.id;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, 'meetings');
@@ -138,15 +146,10 @@ export async function saveMeetingProgress(params: {
     throw new Error('Esta asamblea ya fue finalizada.');
   }
 
-  try {
-    await updateDoc(doc(db, 'meetings', params.meeting.id), {
-      asistencia: params.asistencia,
-      acta: params.acta,
-      ...(params.estado ? { estado: params.estado } : {}),
-    });
-
-    await appendAuditLog({
-      uid: actorFrom(params.actor).uid,
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
+      uid: params.actor.uid,
       rol: params.actor.role,
       usuarioEmail: params.actor.email,
       accion: 'ACTUALIZAR',
@@ -157,14 +160,22 @@ export async function saveMeetingProgress(params: {
         estado: params.estado || params.meeting.estado,
         totalMarcados: Object.keys(params.asistencia).length,
       },
+    },
+    prevHash
+  );
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'meetings', params.meeting.id), {
+      asistencia: params.asistencia,
+      acta: params.acta,
+      ...(params.estado ? { estado: params.estado } : {}),
     });
+    writePreparedAuditInBatch(batch, auditPayload);
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `meetings/${params.meeting.id}`);
   }
-}
-
-function actorFrom(a: ActorInfo) {
-  return a;
 }
 
 /**
@@ -296,14 +307,9 @@ export async function appealFine(params: {
     throw new Error('Describa el sustento de la apelación (mínimo 8 caracteres).');
   }
 
-  try {
-    await updateDoc(doc(db, 'fines', params.fine.id), {
-      estadoPago: 'APELADA',
-      estadoApelacion: 'EN_REVISION',
-      detalleApelacion: params.detalleApelacion.trim(),
-    });
-
-    await appendAuditLog({
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
       uid: params.actor.uid,
       rol: params.actor.role,
       usuarioEmail: params.actor.email,
@@ -319,8 +325,33 @@ export async function appealFine(params: {
         estadoApelacion: 'EN_REVISION',
         detalleApelacion: params.detalleApelacion.trim(),
       },
+    },
+    prevHash
+  );
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const fineRef = doc(db, 'fines', params.fine.id);
+      const snap = await tx.get(fineRef);
+      if (!snap.exists()) throw new Error('Multa no encontrada.');
+      if (snap.data().estadoPago !== 'PENDIENTE') {
+        throw new Error('Solo se pueden apelar multas en estado PENDIENTE.');
+      }
+
+      tx.update(fineRef, {
+        estadoPago: 'APELADA',
+        estadoApelacion: 'EN_REVISION',
+        detalleApelacion: params.detalleApelacion.trim(),
+      });
+      writePreparedAuditInTransaction(tx, auditPayload);
     });
   } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('PENDIENTE') || error.message.includes('no encontrada'))
+    ) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, `fines/${params.fine.id}`);
   }
 }
@@ -343,16 +374,9 @@ export async function condoneFine(params: {
     throw new Error('Debe ingresar un motivo de condonación (mínimo 5 caracteres).');
   }
 
-  try {
-    await updateDoc(doc(db, 'fines', params.fine.id), {
-      estadoPago: 'CONDONADA',
-      saldo: 0,
-      estadoApelacion: 'ACEPTADA',
-      motivoCondonacion: params.motivoCondonacion.trim(),
-      condonadoPorUid: params.actor.uid,
-    });
-
-    await appendAuditLog({
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
       uid: params.actor.uid,
       rol: params.actor.role,
       usuarioEmail: params.actor.email,
@@ -368,8 +392,36 @@ export async function condoneFine(params: {
         saldo: 0,
         motivoCondonacion: params.motivoCondonacion.trim(),
       },
+    },
+    prevHash
+  );
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const fineRef = doc(db, 'fines', params.fine.id);
+      const snap = await tx.get(fineRef);
+      if (!snap.exists()) throw new Error('Multa no encontrada.');
+      const curState = String(snap.data().estadoPago || '');
+      if (['PAGADA', 'PAGADO', 'CONDONADA', 'ANULADO'].includes(curState)) {
+        throw new Error(`No se puede condonar una multa en estado ${curState}.`);
+      }
+
+      tx.update(fineRef, {
+        estadoPago: 'CONDONADA',
+        saldo: 0,
+        estadoApelacion: 'ACEPTADA',
+        motivoCondonacion: params.motivoCondonacion.trim(),
+        condonadoPorUid: params.actor.uid,
+      });
+      writePreparedAuditInTransaction(tx, auditPayload);
     });
   } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('No se puede') || error.message.includes('no encontrada'))
+    ) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, `fines/${params.fine.id}`);
   }
 }
@@ -389,14 +441,9 @@ export async function rejectFineAppeal(params: {
     throw new Error('Ingrese el motivo del rechazo de apelación.');
   }
 
-  try {
-    await updateDoc(doc(db, 'fines', params.fine.id), {
-      estadoPago: 'PENDIENTE',
-      estadoApelacion: 'RECHAZADA',
-      motivoCondonacion: `Apelación rechazada: ${params.motivoRechazo.trim()}`.slice(0, 500),
-    });
-
-    await appendAuditLog({
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
       uid: params.actor.uid,
       rol: params.actor.role,
       usuarioEmail: params.actor.email,
@@ -409,8 +456,33 @@ export async function rejectFineAppeal(params: {
         estadoApelacion: 'RECHAZADA',
         motivoRechazo: params.motivoRechazo.trim(),
       },
+    },
+    prevHash
+  );
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const fineRef = doc(db, 'fines', params.fine.id);
+      const snap = await tx.get(fineRef);
+      if (!snap.exists()) throw new Error('Multa no encontrada.');
+      if (snap.data().estadoPago !== 'APELADA') {
+        throw new Error('Solo se pueden rechazar multas en estado APELADA.');
+      }
+
+      tx.update(fineRef, {
+        estadoPago: 'PENDIENTE',
+        estadoApelacion: 'RECHAZADA',
+        motivoCondonacion: `Apelación rechazada: ${params.motivoRechazo.trim()}`.slice(0, 500),
+      });
+      writePreparedAuditInTransaction(tx, auditPayload);
     });
   } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('APELADA') || error.message.includes('no encontrada'))
+    ) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, `fines/${params.fine.id}`);
   }
 }

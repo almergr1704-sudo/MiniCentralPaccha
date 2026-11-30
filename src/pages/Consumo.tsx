@@ -1173,7 +1173,6 @@ export default function Consumo() {
                 <tbody className="divide-y divide-slate-800/70">
                   {paginatedConsumptions.map((c) => {
                     const client = clientsById.get(c.clientId);
-                    const supply = suppliesByCode.get(c.codigoSuministro);
                     const hasNext = hasSubsequentReading(consumptions, c.codigoSuministro, c.mes);
                     const canEditThis =
                       !readOnly &&

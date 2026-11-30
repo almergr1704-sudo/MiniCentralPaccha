@@ -1,7 +1,6 @@
 import {
   collection,
   doc,
-  getDoc,
   getDocs,
   limit,
   orderBy,
@@ -15,7 +14,6 @@ import {
   onSnapshot,
   Unsubscribe,
 } from 'firebase/firestore';
-import { z } from 'zod';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { getLimaDateString, getLimaIsoTimestamp, getLimaMonthString } from '../lib/timezone';
 import { normalizarNombreApellido } from '../lib/utils';

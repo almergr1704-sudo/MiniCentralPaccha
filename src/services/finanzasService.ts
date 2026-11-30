@@ -1,12 +1,11 @@
 import {
-  addDoc,
   collection,
   doc,
   onSnapshot,
   orderBy,
   query,
   runTransaction,
-  updateDoc,
+  writeBatch,
   Unsubscribe,
 } from 'firebase/firestore';
 import { z } from 'zod';
@@ -26,9 +25,9 @@ import {
   TransactionSchema,
 } from '../schemas';
 import {
-  appendAuditLog,
   getLatestAuditHash,
   prepareAuditLogPayload,
+  writePreparedAuditInBatch,
   writePreparedAuditInTransaction,
 } from './auditService';
 import { allocateCounterInTransaction } from './counterService';
@@ -675,16 +674,9 @@ export async function toggleTransactionConciliated(
   actor: ActorInfo
 ): Promise<void> {
   const txMonth = txItem.mes || txItem.fecha.slice(0, 7);
-  try {
-    await runTransaction(db, async (tx) => {
-      await assertMonthOpenInTransaction(tx, txMonth);
-      const refDoc = doc(db, 'transactions', txItem.id);
-      const snap = await tx.get(refDoc);
-      if (!snap.exists()) throw new Error('Transacción no encontrada.');
-      tx.update(refDoc, { conciliado });
-    });
-
-    await appendAuditLog({
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
       uid: actor.uid,
       rol: actor.role,
       usuarioEmail: actor.email,
@@ -693,6 +685,18 @@ export async function toggleTransactionConciliated(
       documentoAfectado: `transactions/${txItem.id} (${txItem.comprobante})`,
       valoresAntes: { conciliado: txItem.conciliado },
       valoresDespues: { conciliado },
+    },
+    prevHash
+  );
+
+  try {
+    await runTransaction(db, async (tx) => {
+      await assertMonthOpenInTransaction(tx, txMonth);
+      const refDoc = doc(db, 'transactions', txItem.id);
+      const snap = await tx.get(refDoc);
+      if (!snap.exists()) throw new Error('Transacción no encontrada.');
+      tx.update(refDoc, { conciliado });
+      writePreparedAuditInTransaction(tx, auditPayload);
     });
   } catch (error) {
     if (error instanceof Error && error.message.includes('CERRADO')) throw error;
@@ -726,9 +730,10 @@ export async function createObservation(
     fechaRegistro: nowLima,
   });
 
-  try {
-    const refDoc = await addDoc(collection(db, 'observaciones'), payload);
-    await appendAuditLog({
+  const refDoc = doc(collection(db, 'observaciones'));
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
       uid: actor.uid,
       rol: actor.role,
       usuarioEmail: actor.email,
@@ -742,7 +747,15 @@ export async function createObservation(
         referenciaId: payload.referenciaId || null,
         severidad: payload.severidad,
       },
-    });
+    },
+    prevHash
+  );
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(refDoc, payload);
+    writePreparedAuditInBatch(batch, auditPayload);
+    await batch.commit();
     return refDoc.id;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, 'observaciones');
@@ -755,12 +768,9 @@ export async function updateObservationResponse(params: {
   respuestaAdmin: string;
   actor: ActorInfo;
 }): Promise<void> {
-  try {
-    await updateDoc(doc(db, 'observaciones', params.observacion.id), {
-      estado: params.estado,
-      respuestaAdmin: params.respuestaAdmin.trim(),
-    });
-    await appendAuditLog({
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
       uid: params.actor.uid,
       rol: params.actor.role,
       usuarioEmail: params.actor.email,
@@ -772,7 +782,18 @@ export async function updateObservationResponse(params: {
         estado: params.estado,
         respuestaAdmin: params.respuestaAdmin.trim(),
       },
+    },
+    prevHash
+  );
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'observaciones', params.observacion.id), {
+      estado: params.estado,
+      respuestaAdmin: params.respuestaAdmin.trim(),
     });
+    writePreparedAuditInBatch(batch, auditPayload);
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `observaciones/${params.observacion.id}`);
   }

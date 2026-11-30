@@ -453,12 +453,24 @@ service cloud.firestore {
     match /consumptions/{consumptionId} {
       allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR']);
       allow get: if isValidId(consumptionId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR']);
-      allow create: if isValidId(consumptionId) && hasRole(['ADMIN', 'OPERATOR']) && isValidConsumption(incoming()) && incoming().createdByUid == request.auth.uid;
+      allow create: if isValidId(consumptionId)
+        && hasRole(['ADMIN', 'OPERATOR'])
+        && isValidConsumption(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && !isMonthClosed(incoming().mes);
       allow update: if isValidId(consumptionId) && isValidConsumption(incoming())
         && incoming().createdByUid == existing().createdByUid
         && (
-          (hasRole(['ADMIN', 'TESORERO']) && incoming().diff(existing()).affectedKeys().hasOnly(['estadoPago', 'saldo', 'motivoAnulacion', 'observacion', 'fechaPago', 'comprobantePago', 'metodoPago', 'montoMora', 'moraPagada']))
-          || (hasRole(['ADMIN', 'OPERATOR']) && existing().estadoPago == 'PENDIENTE' && incoming().diff(existing()).affectedKeys().hasOnly(['lecturaAnterior', 'lecturaActual', 'reinicioMedidor', 'lecturaMaximaUtilizada', 'kwh', 'montoCalculado', 'saldo', 'evidenciaUrl', 'evidenciaPath', 'observacion', 'motivoEdicion', 'editedByUid', 'editedAt', 'fechaLectura', 'exoneradoComite', 'diasExonerados', 'descuentoExoneracion']))
+          (hasRole(['ADMIN', 'TESORERO'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['estadoPago', 'saldo', 'motivoAnulacion', 'observacion', 'fechaPago', 'comprobantePago', 'metodoPago', 'montoMora', 'moraPagada'])
+            && (
+              (incoming().estadoPago in ['PARCIAL', 'PAGADO'] && !incoming().diff(existing()).affectedKeys().hasAny(['motivoAnulacion']))
+              || !isMonthClosed(existing().mes)
+            ))
+          || (hasRole(['ADMIN', 'OPERATOR'])
+            && existing().estadoPago == 'PENDIENTE'
+            && !isMonthClosed(existing().mes)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['lecturaAnterior', 'lecturaActual', 'reinicioMedidor', 'lecturaMaximaUtilizada', 'kwh', 'montoCalculado', 'saldo', 'evidenciaUrl', 'evidenciaPath', 'observacion', 'motivoEdicion', 'editedByUid', 'editedAt', 'fechaLectura', 'exoneradoComite', 'diasExonerados', 'descuentoExoneracion']))
         );
       allow delete: if false;
     }
@@ -519,9 +531,30 @@ service cloud.firestore {
 
     match /resumenes/{resumenId} {
       allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'VOCAL']);
-      allow get: if isValidId(resumenId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'VOCAL']);
-      allow create: if isValidId(resumenId) && hasRole(['ADMIN', 'TESORERO']) && isValidResumen(incoming()) && incoming().generadoPorUid == request.auth.uid;
-      allow update: if isValidId(resumenId) && hasRole(['ADMIN', 'TESORERO']) && isValidResumen(incoming());
+      allow get: if isValidId(resumenId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'VOCAL', 'OPERATOR']);
+      allow create: if isValidId(resumenId) && isValidResumen(incoming()) && incoming().generadoPorUid == request.auth.uid && (
+        hasRole(['ADMIN', 'TESORERO'])
+        || (hasRole(['OPERATOR'])
+            && incoming().totalSocios == 0
+            && incoming().totalUsuarios == 0
+            && incoming().totalRecaudado == 0
+            && incoming().totalEgresos == 0
+            && (!('ingresosPorCategoria' in incoming()) || incoming().ingresosPorCategoria.size() == 0)
+            && (!('egresosPorCategoria' in incoming()) || incoming().egresosPorCategoria.size() == 0))
+      );
+      allow update: if isValidId(resumenId) && isValidResumen(incoming()) && (
+        hasRole(['ADMIN', 'TESORERO'])
+        || (hasRole(['OPERATOR'])
+            && incoming().generadoPorUid == request.auth.uid
+            && incoming().periodo == existing().periodo
+            && incoming().totalSocios == existing().totalSocios
+            && incoming().totalUsuarios == existing().totalUsuarios
+            && incoming().totalRecaudado == existing().totalRecaudado
+            && incoming().totalEgresos == existing().totalEgresos
+            && incoming().get('ingresosPorCategoria', {}) == existing().get('ingresosPorCategoria', {})
+            && incoming().get('egresosPorCategoria', {}) == existing().get('egresosPorCategoria', {})
+            && incoming().get('morosidadPendiente', 0) == existing().get('morosidadPendiente', 0))
+      );
       allow delete: if false;
     }
 

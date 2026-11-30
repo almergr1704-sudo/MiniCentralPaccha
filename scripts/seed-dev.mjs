@@ -78,8 +78,15 @@ const sampleClients = [
     estado: 'ACTIVO',
     consentimientoDatos: true,
     consentimientoFecha: limaIso,
-    direccion: { sector: 'Paccha Centro', referencia: 'Plaza Principal s/n' },
+    direccion: {
+      tipoVia: 'Jr.',
+      nombreVia: 'Plaza Principal',
+      numeroDireccion: 'S/N',
+      sector: 'Paccha Centro',
+      referenciaDireccion: 'Frente al local comunal',
+    },
     fechaRegistro: limaIso,
+    createdByUid: 'seed-dev',
     supplyCode: 'S-2026-0001',
     meterNumber: 'M-000101',
     isSocio: true,
@@ -96,8 +103,15 @@ const sampleClients = [
     estado: 'ACTIVO',
     consentimientoDatos: true,
     consentimientoFecha: limaIso,
-    direccion: { sector: 'Barrio Alto', referencia: 'Jr. Progreso 210' },
+    direccion: {
+      tipoVia: 'Jr.',
+      nombreVia: 'Progreso',
+      numeroDireccion: '210',
+      sector: 'Barrio Alto',
+      referenciaDireccion: 'A dos cuadras del reservorio',
+    },
     fechaRegistro: limaIso,
+    createdByUid: 'seed-dev',
     supplyCode: 'S-2026-0002',
     meterNumber: 'M-000102',
     isSocio: false,
@@ -107,18 +121,21 @@ const sampleClients = [
 
 for (const c of sampleClients) {
   const { supplyCode, meterNumber, isSocio, fase, ...clientDoc } = c;
+  const meterDocId = `seed-${meterNumber}`;
   batch.set(db.collection('clients').doc(c.id), clientDoc, { merge: true });
   batch.set(
-    db.collection('medidores').doc(`seed-${meterNumber}`),
+    db.collection('medidores').doc(meterDocId),
     {
       numero: meterNumber,
-      codigoSuministro: supplyCode,
       marca: 'Elster',
       fase,
+      fechaInstalacion: limaIso.slice(0, 10),
+      estado: 'ACTIVO',
       lecturaInicial: 0,
       lecturaMaxima: 99999,
-      fechaInstalacion: limaIso.slice(0, 10),
-      activo: true,
+      codigoSuministroActual: supplyCode,
+      historialCambios: [],
+      createdByUid: 'seed-dev',
     },
     { merge: true }
   );
@@ -127,13 +144,28 @@ for (const c of sampleClients) {
     {
       codigoSuministro: supplyCode,
       titularActualId: c.id,
-      medidorActualId: `seed-${meterNumber}`,
-      isSocio,
       faseSuministro: fase,
+      isSocio,
+      ...(isSocio ? { fechaSocio: limaIso.slice(0, 10) } : {}),
+      direccionPropia: c.direccion,
+      medidorActualId: meterDocId,
       estado: 'ACTIVO',
-      direccion: c.direccion,
-      creadoEn: limaIso,
+      fechaCreacion: limaIso,
       actualizadoEn: limaIso,
+      createdByUid: 'seed-dev',
+    },
+    { merge: true }
+  );
+  batch.set(
+    db.collection('suppliesInfo').doc(supplyCode).collection('titulares').doc(`seed-tit-${c.id}`),
+    {
+      clientId: c.id,
+      nombreTitular: `${c.nombres} ${c.apellidos}`.trim(),
+      dniRuc: c.dniRuc,
+      fechaInicio: limaIso,
+      fechaFin: null,
+      motivoCambio: 'Registro inicial semilla de desarrollo',
+      registradoPorUid: 'seed-dev',
     },
     { merge: true }
   );

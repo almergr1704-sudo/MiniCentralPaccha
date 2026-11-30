@@ -352,7 +352,7 @@ export default function Configuracion() {
       message:
         '¿Confirmas desactivar el código TOTP para tu cuenta? Recomendamos mantenerlo activo para proteger operaciones financieras.',
       confirmLabel: 'Desactivar 2FA',
-      danger: true,
+      type: 'danger',
     });
     if (!ok) return;
 
@@ -455,7 +455,7 @@ export default function Configuracion() {
       message:
         'Se verificará el respaldo previo, la palabra REINICIAR y tu contraseña actual para registrar la autorización en auditoría y mostrar el comando de ejecución local.',
       confirmLabel: 'Autorizar y Generar Comando',
-      danger: true,
+      type: 'danger',
     });
     if (!ok) return;
 
@@ -1034,7 +1034,7 @@ export default function Configuracion() {
                           <option value="">-- Sin suministro exonerado --</option>
                           {selectableSupplies.map((s) => (
                             <option key={s.codigoSuministro} value={s.codigoSuministro}>
-                              {s.codigoSuministro} ({s.fase})
+                              {s.codigoSuministro} ({s.faseSuministro})
                             </option>
                           ))}
                         </select>

@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
-  CheckCircle2,
   DollarSign,
   Eye,
   Lock,
@@ -675,7 +674,7 @@ export function AnnulTransactionModal({
     const ok = await confirm({
       title: 'Confirmar Anulación con Reversa',
       message: `Se marcará ${txItem.comprobante} como ANULADO y se generará automáticamente una transacción de reversa vinculada por ${formatCurrency(txItem.monto)}.`,
-      destructive: true,
+      type: 'danger',
     });
     if (!ok) return;
 
@@ -907,7 +906,7 @@ export function ServiceCutModal({
         step === 'PRE_CORTE'
           ? `¿Pasar suministro ${supply.codigoSuministro} (${clientName}) a PRE-CORTE con fecha límite ${fechaLimite}?`
           : `¿Ejecutar el corte definitivo del suministro ${supply.codigoSuministro} (${clientName})?`,
-      destructive: step === 'CORTADO',
+      type: step === 'CORTADO' ? 'danger' : 'warning',
     });
     if (!ok) return;
 
@@ -1081,7 +1080,7 @@ export function CierreMonthActionModal({
         mode === 'CLOSE'
           ? `Un mes cerrado bloqueará crear, editar y anular movimientos del período ${mes}. ¿Confirmas el cierre?`
           : `¿Confirmas reabrir el mes ${mes}? Esta acción quedará auditada.`,
-      destructive: mode === 'CLOSE',
+      type: mode === 'CLOSE' ? 'danger' : 'warning',
     });
     if (!ok) return;
 

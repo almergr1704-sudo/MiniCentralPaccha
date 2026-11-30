@@ -24,7 +24,7 @@ Leyenda: **L** = Leer / Listar · **C** = Crear · **E** = Editar / Actualizar �
 | **Dashboard** (`/`) | L | L | L | — | — | — |
 | **Clientes y Suministros** (`/clientes`) | L, C, E, A, EX | L, C, E, A, EX | L, EX | — *(solo lectura DB)* | — *(solo lectura DB)* | — |
 | **Medidores** (`/clientes` / `/consumo`) | L, C, E, A | L, C, E, A | L | L *(lectura)* | L *(lectura)* | — |
-| **Trabajadores de Planta** (`/trabajadores`) | L, C, E, A | L, C, E, A | — *(acceso DB solo ADMIN/TESORERO)* | — | — | — |
+| **Trabajadores de Planta** (`/trabajadores`) | L, C, E, A | L, C, E, A | L, EX | — | — | — |
 | **Consumo y Lecturas** (`/consumo`) | L, C, E, A, EX | L, E *(pago)*, A, EX | L, EX | L, C *(lecturas)* | — | — |
 | **Recibos y Cobranza** (`/recibos`) | L, C, E *(cobro)*, EX | L, C, E *(cobro)*, EX | L, EX | — | — | — |
 | **Finanzas, Cierres y Resúmenes** (`/finanzas`) | L, C, E, A, EX | L, C, E, A, EX | L, EX | — | — | — |
@@ -32,7 +32,7 @@ Leyenda: **L** = Leer / Listar · **C** = Crear · **E** = Editar / Actualizar �
 | **Reuniones y Asistencia** (`/reuniones`) | L, C, E, A, EX | L, EX | L, EX | — | L, C, E, A, EX | — |
 | **Multas** (`/reuniones` / `/finanzas`) | L, C, E, A | L, E *(cobro)* | L | — | L, C, E *(apelación)* | — |
 | **Reportes** (`/reportes`) | L, EX | L, EX | L, EX | — | — | L, EX |
-| **Observaciones** (`/observaciones`) | L, C, E | L | L, C, E | — | — | — |
+| **Observaciones** (`/observaciones`) | L, C, E | L, E *(respuesta/estado)* | L, C, E | — | — | — |
 | **Usuarios** (`/usuarios`) | L, C, E, A | — | — | — | — | — |
 | **Auditoría** (`/auditoria`) | L, Verificar Cadena | — | L, Verificar Cadena | — | — | — |
 | **Configuración Tarifas/Parámetros** (`/config`) | L, E | L | L | — | — | — |
@@ -42,7 +42,7 @@ Leyenda: **L** = Leer / Listar · **C** = Crear · **E** = Editar / Actualizar �
 | **Privacidad Ley 29733 y WhatsApp** (`/privacidad`) | L, E *(consent.)* | L, E *(consent.)* | L | L *(política/wa.me)* | L *(política/wa.me)* | L *(política/wa.me)* |
 | **Mi Cuenta / Cambio de Contraseña** (`/cambiar-contrasena`, `/config`) | L, E *(propia)* | L, E *(propia)* | L, E *(propia)* | L, E *(propia)* | L, E *(propia)* | L, E *(propia)* |
 | **Contadores Atómicos** (`counters`) | L, Init/Tx | L, Incremento Tx | — | L, Incremento Tx | L, Incremento Tx | — |
-| **Storage Evidencias** (`/evidencias/...`) | Subir (≤1MB), Leer | Leer | Leer | Subir (≤1MB) | — | — |
+| **Storage Evidencias** (`/evidencias/...`) | Subir (≤1MB), Leer | Leer | Leer | Subir (≤1MB), Leer | — | — |
 
 ---
 

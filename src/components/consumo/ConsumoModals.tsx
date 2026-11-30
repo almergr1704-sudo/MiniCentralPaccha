@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
-  CheckCircle2,
   CreditCard,
   Download,
   Edit3,
@@ -13,7 +12,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 import { useAuth } from '../../contexts/AuthContext';
-import { Badge, Button, ImportSummaryModal, useConfirm } from '../ui';
+import { Button, ImportSummaryModal, useConfirm } from '../ui';
 import { calculateKwhConsumption, calculateMonthlyConsumptionBilling, CommitteeEntity } from '../../lib/billing';
 import { exportRowsToExcel } from '../../lib/exportUtils';
 import { formatCurrency } from '../../lib/utils';

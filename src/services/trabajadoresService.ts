@@ -1,5 +1,4 @@
 import {
-  addDoc,
   collection,
   doc,
   getDocs,
@@ -8,8 +7,8 @@ import {
   orderBy,
   query,
   runTransaction,
-  updateDoc,
   where,
+  writeBatch,
   Unsubscribe,
 } from 'firebase/firestore';
 import { z } from 'zod';
@@ -22,9 +21,9 @@ import {
   TransactionSchema,
 } from '../schemas';
 import {
-  appendAuditLog,
   getLatestAuditHash,
   prepareAuditLogPayload,
+  writePreparedAuditInBatch,
   writePreparedAuditInTransaction,
 } from './auditService';
 import { allocateCounterInTransaction } from './counterService';
@@ -124,9 +123,10 @@ export async function createTrabajador(
     createdByUid: actor.uid,
   });
 
-  try {
-    const refDoc = await addDoc(collection(db, 'trabajadores'), payload);
-    await appendAuditLog({
+  const refDoc = doc(collection(db, 'trabajadores'));
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
       uid: actor.uid,
       rol: actor.role,
       usuarioEmail: actor.email,
@@ -140,7 +140,15 @@ export async function createTrabajador(
         cargo: payload.cargo,
         sueldoMensual: payload.sueldoMensual,
       },
-    });
+    },
+    prevHash
+  );
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(refDoc, payload);
+    writePreparedAuditInBatch(batch, auditPayload);
+    await batch.commit();
     return refDoc.id;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, 'trabajadores');
@@ -178,9 +186,9 @@ export async function updateTrabajador(
   const { id: _ignored, ...docBody } = payload;
   void _ignored;
 
-  try {
-    await updateDoc(doc(db, 'trabajadores', trabajador.id), docBody);
-    await appendAuditLog({
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
       uid: actor.uid,
       rol: actor.role,
       usuarioEmail: actor.email,
@@ -197,7 +205,15 @@ export async function updateTrabajador(
         sueldoMensual: docBody.sueldoMensual,
         estado: docBody.estado,
       },
-    });
+    },
+    prevHash
+  );
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'trabajadores', trabajador.id), docBody);
+    writePreparedAuditInBatch(batch, auditPayload);
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `trabajadores/${trabajador.id}`);
   }

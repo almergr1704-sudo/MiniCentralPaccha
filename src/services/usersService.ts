@@ -7,14 +7,13 @@ import {
 } from 'firebase/auth';
 import {
   collection,
-  deleteDoc,
   doc,
   getDoc,
   onSnapshot,
   orderBy,
   query,
-  setDoc,
   updateDoc,
+  writeBatch,
   Unsubscribe,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -30,7 +29,11 @@ import {
   PasswordPolicySchema,
   UserRole,
 } from '../schemas';
-import { appendAuditLog } from './auditService';
+import {
+  getLatestAuditHash,
+  prepareAuditLogPayload,
+  writePreparedAuditInBatch,
+} from './auditService';
 import type { ActorInfo } from './clientsService';
 
 export type AdminUserRecord = AdminProfile;
@@ -114,26 +117,33 @@ export async function createSystemUser(
     actualizadoEn: nowLima,
   });
 
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
+      uid: actor.uid,
+      rol: actor.role,
+      usuarioEmail: actor.email,
+      accion: 'CREAR',
+      modulo: 'USUARIOS',
+      documentoAfectado: `admins/${createdUid}`,
+      valoresAntes: null,
+      valoresDespues: {
+        email: normalizedEmail,
+        role: input.role,
+        mustChangePassword: true,
+      },
+    },
+    prevHash
+  );
+
   try {
-    await setDoc(doc(db, 'admins', createdUid), profile);
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'admins', createdUid), profile);
+    writePreparedAuditInBatch(batch, auditPayload);
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `admins/${createdUid}`);
   }
-
-  await appendAuditLog({
-    uid: actor.uid,
-    rol: actor.role,
-    usuarioEmail: actor.email,
-    accion: 'CREAR',
-    modulo: 'USUARIOS',
-    documentoAfectado: `admins/${createdUid}`,
-    valoresAntes: null,
-    valoresDespues: {
-      email: normalizedEmail,
-      role: input.role,
-      mustChangePassword: true,
-    },
-  });
 
   return { uid: createdUid, email: normalizedEmail };
 }
@@ -164,8 +174,30 @@ export async function updateSystemUserRoleAndStatus(params: {
     actualizadoEn: nowLima,
   });
 
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
+      uid: params.actor.uid,
+      rol: params.actor.role,
+      usuarioEmail: params.actor.email,
+      accion: 'ACTUALIZAR',
+      modulo: 'USUARIOS',
+      documentoAfectado: `admins/${params.target.uid}`,
+      valoresAntes: {
+        role: params.target.role,
+        estado: params.target.estado,
+      },
+      valoresDespues: {
+        role: updated.role,
+        estado: updated.estado,
+      },
+    },
+    prevHash
+  );
+
   try {
-    await updateDoc(doc(db, 'admins', params.target.uid), {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'admins', params.target.uid), {
       role: updated.role,
       estado: updated.estado,
       nombres: updated.nombres,
@@ -173,26 +205,11 @@ export async function updateSystemUserRoleAndStatus(params: {
       twoFactorRequired: updated.twoFactorRequired,
       actualizadoEn: nowLima,
     });
+    writePreparedAuditInBatch(batch, auditPayload);
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `admins/${params.target.uid}`);
   }
-
-  await appendAuditLog({
-    uid: params.actor.uid,
-    rol: params.actor.role,
-    usuarioEmail: params.actor.email,
-    accion: 'ACTUALIZAR',
-    modulo: 'USUARIOS',
-    documentoAfectado: `admins/${params.target.uid}`,
-    valoresAntes: {
-      role: params.target.role,
-      estado: params.target.estado,
-    },
-    valoresDespues: {
-      role: updated.role,
-      estado: updated.estado,
-    },
-  });
 }
 
 export async function resetUserAccess(params: {
@@ -218,32 +235,39 @@ export async function resetUserAccess(params: {
     patch.twoFactorUpdatedAt = nowLima;
   }
 
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
+      uid: params.actor.uid,
+      rol: params.actor.role,
+      usuarioEmail: params.actor.email,
+      accion: 'ACTUALIZAR',
+      modulo: 'USUARIOS',
+      documentoAfectado: `admins/${params.target.uid}`,
+      valoresAntes: {
+        mustChangePassword: params.target.mustChangePassword,
+        twoFactorEnabled: Boolean(params.target.twoFactorEnabled),
+      },
+      valoresDespues: {
+        sendResetEmail: params.sendResetEmail,
+        forcePasswordChange: params.forcePasswordChange,
+        resetTwoFactor: params.resetTwoFactor,
+      },
+    },
+    prevHash
+  );
+
   try {
-    await updateDoc(doc(db, 'admins', params.target.uid), patch);
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'admins', params.target.uid), patch);
+    writePreparedAuditInBatch(batch, auditPayload);
+    await batch.commit();
     if (params.sendResetEmail) {
       await sendPasswordResetEmail(auth, params.target.email);
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `admins/${params.target.uid}`);
   }
-
-  await appendAuditLog({
-    uid: params.actor.uid,
-    rol: params.actor.role,
-    usuarioEmail: params.actor.email,
-    accion: 'ACTUALIZAR',
-    modulo: 'USUARIOS',
-    documentoAfectado: `admins/${params.target.uid}`,
-    valoresAntes: {
-      mustChangePassword: params.target.mustChangePassword,
-      twoFactorEnabled: Boolean(params.target.twoFactorEnabled),
-    },
-    valoresDespues: {
-      sendResetEmail: params.sendResetEmail,
-      forcePasswordChange: params.forcePasswordChange,
-      resetTwoFactor: params.resetTwoFactor,
-    },
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -283,27 +307,34 @@ export async function enableOwnMfa(params: {
     backupHashes,
   });
 
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
+      uid: params.uid,
+      rol: params.role,
+      usuarioEmail: params.email,
+      accion: 'ACTUALIZAR',
+      modulo: 'AUTH',
+      documentoAfectado: `admins/${params.uid}`,
+      valoresAntes: { twoFactorEnabled: false },
+      valoresDespues: { twoFactorEnabled: true, metodo: 'TOTP_RFC6238' },
+    },
+    prevHash
+  );
+
   try {
-    await setDoc(doc(db, 'admins', params.uid, 'private', 'mfa'), privatePayload);
-    await updateDoc(doc(db, 'admins', params.uid), {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'admins', params.uid, 'private', 'mfa'), privatePayload);
+    batch.update(doc(db, 'admins', params.uid), {
       twoFactorEnabled: true,
       twoFactorUpdatedAt: nowLima,
       actualizadoEn: nowLima,
     });
+    writePreparedAuditInBatch(batch, auditPayload);
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `admins/${params.uid}/private/mfa`);
   }
-
-  await appendAuditLog({
-    uid: params.uid,
-    rol: params.role,
-    usuarioEmail: params.email,
-    accion: 'ACTUALIZAR',
-    modulo: 'AUTH',
-    documentoAfectado: `admins/${params.uid}`,
-    valoresAntes: { twoFactorEnabled: false },
-    valoresDespues: { twoFactorEnabled: true, metodo: 'TOTP_RFC6238' },
-  });
 }
 
 export async function disableOwnMfa(params: {
@@ -312,27 +343,34 @@ export async function disableOwnMfa(params: {
   email?: string;
 }): Promise<void> {
   const nowLima = getLimaIsoTimestamp();
+  const prevHash = await getLatestAuditHash();
+  const auditPayload = await prepareAuditLogPayload(
+    {
+      uid: params.uid,
+      rol: params.role,
+      usuarioEmail: params.email,
+      accion: 'ACTUALIZAR',
+      modulo: 'AUTH',
+      documentoAfectado: `admins/${params.uid}`,
+      valoresAntes: { twoFactorEnabled: true },
+      valoresDespues: { twoFactorEnabled: false },
+    },
+    prevHash
+  );
+
   try {
-    await deleteDoc(doc(db, 'admins', params.uid, 'private', 'mfa')).catch(() => {});
-    await updateDoc(doc(db, 'admins', params.uid), {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'admins', params.uid, 'private', 'mfa'));
+    batch.update(doc(db, 'admins', params.uid), {
       twoFactorEnabled: false,
       twoFactorUpdatedAt: nowLima,
       actualizadoEn: nowLima,
     });
+    writePreparedAuditInBatch(batch, auditPayload);
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `admins/${params.uid}`);
   }
-
-  await appendAuditLog({
-    uid: params.uid,
-    rol: params.role,
-    usuarioEmail: params.email,
-    accion: 'ACTUALIZAR',
-    modulo: 'AUTH',
-    documentoAfectado: `admins/${params.uid}`,
-    valoresAntes: { twoFactorEnabled: true },
-    valoresDespues: { twoFactorEnabled: false },
-  });
 }
 
 export async function verifyOwnMfaChallenge(params: {

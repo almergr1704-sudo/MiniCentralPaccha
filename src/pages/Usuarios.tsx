@@ -213,7 +213,7 @@ export default function Usuarios() {
     const ok = await confirm({
       title: nextEstado === 'INACTIVO' ? 'Desactivar Cuenta' : 'Reactivar Cuenta',
       message: `¿Confirmas cambiar el estado de ${u.email} a ${nextEstado}?`,
-      variant: nextEstado === 'INACTIVO' ? 'danger' : 'default',
+      type: nextEstado === 'INACTIVO' ? 'danger' : 'confirm',
     });
     if (!ok) return;
 
