@@ -1,813 +1,942 @@
-import React, { useState, useMemo, useEffect } from 'react';
-import { PlusCircle, Search, UserCheck, UserPlus, CheckCircle, X, DollarSign, Zap } from 'lucide-react';
-import { useAppContext } from '../store/AppContext';
-import { Button } from './ui';
-import { useConfirm } from './ui/ConfirmDialog';
-import { ClientFormFields } from './ClientFormFields';
-import { normalizeSupplyCode, normalizeSearchText, scoreClientSuppliesMatch, normalizarNombreApellido } from '../lib/utils';
-import { Client } from '../store/types';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Building2,
+  CheckCircle2,
+  CreditCard,
+  Gauge,
+  MapPin,
+  Search,
+  User,
+  UserPlus,
+  X,
+  Zap,
+} from 'lucide-react';
 import { toast } from 'react-hot-toast';
-import { generateGeneralPaymentReceiptPDF } from '../lib/receipts';
-import { useFormPristine } from '../hooks/useFormPristine';
+import { useAuth } from '../contexts/AuthContext';
+import { useConfirm, Button, Badge } from './ui';
+import { formatCurrency, normalizeSearchText } from '../lib/utils';
+import { generateNewServiceSalePDF } from '../lib/receipts';
+import {
+  ClientRecord,
+  executeNewSaleTransaction,
+  formatStructuredAddress,
+  getClientDisplayName,
+  SupplyInfoRecord,
+} from '../services/clientsService';
+import { GlobalSettings, SUPPLY_CODE_REGEX } from '../schemas';
 
 interface NuevaVentaModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSuccess?: (clientId: string, supplyCode: string) => void;
+  clients: ClientRecord[];
+  supplies: SupplyInfoRecord[];
+  settings: GlobalSettings;
+  onSuccess?: () => void;
 }
 
-export function NuevaVentaModal({ isOpen, onClose, onSuccess }: NuevaVentaModalProps) {
-  const { confirm } = useConfirm();
-  const { 
-    clients, 
-    settings, 
-    addClient, 
-    updateClient, 
-    addTransaction, 
-    setSupplySocioStatus, 
-    suppliesInfo 
-  } = useAppContext();
+const DEFAULT_ADDRESS = {
+  tipoVia: 'Jr.',
+  nombreVia: '',
+  numeroDireccion: 'S/N',
+  sector: 'Paccha Centro',
+  referenciaDireccion: '',
+};
 
-  // Sale Type: new client vs existing client
-  const [saleType, setSaleType] = useState<'NEW_CLIENT' | 'EXISTING_CLIENT'>('NEW_CLIENT');
-  
-  // Existing client selection
-  const [selectedClientId, setSelectedClientId] = useState('');
-  const [useExistingAddress, setUseExistingAddress] = useState(true);
-  const [clientSearchQuery, setClientSearchQuery] = useState('');
-  
-  // Natural Person surname state
+export function NuevaVentaModal({
+  isOpen,
+  onClose,
+  clients,
+  supplies,
+  settings,
+  onSuccess,
+}: NuevaVentaModalProps) {
+  const { user, userRole } = useAuth();
+  const { confirm } = useConfirm();
+
+  const [clientMode, setClientMode] = useState<'NEW' | 'EXISTING'>('NEW');
+  const [clientSearch, setClientSearch] = useState('');
+  const [existingClientId, setExistingClientId] = useState('');
+
+  const [tipoPersona, setTipoPersona] = useState<'PERSONA' | 'EMPRESA'>('PERSONA');
+  const [nombres, setNombres] = useState('');
   const [apellidoPaterno, setApellidoPaterno] = useState('');
   const [apellidoMaterno, setApellidoMaterno] = useState('');
+  const [razonSocial, setRazonSocial] = useState('');
+  const [dniRuc, setDniRuc] = useState('');
+  const [telefono, setTelefono] = useState('');
+  const [correo, setCorreo] = useState('');
+  const [consentimientoDatos, setConsentimientoDatos] = useState(true);
+  const [direccionCliente, setDireccionCliente] = useState({ ...DEFAULT_ADDRESS });
 
-  // Form State
-  const [formData, setFormData] = useState({
-    tipoPersona: 'PERSONA' as 'PERSONA' | 'EMPRESA',
-    nombres: '',
-    apellidos: '',
-    dni: '',
-    direccion: '',
-    sector: '',
-    referenciaDireccion: '',
-    telefono: '',
-    codigoSuministro: '',
-    numeroMedidor: '',
-    tipo: 'USUARIO' as 'USUARIO' | 'SOCIO',
-    categoria: 'MONOFASICO' as 'MONOFASICO' | 'TRIFASICO',
-    montoPagado: settings?.ventaNuevoServicio || 0,
-    observacionPago: 'Venta de Nuevo Servicio de Energía',
-    tipoVia: '',
-    nombreVia: '',
-    numeroDireccion: '',
-  });
+  const [supplyCodeMode, setSupplyCodeMode] = useState<'AUTO' | 'MANUAL'>('AUTO');
+  const [manualSupplyCode, setManualSupplyCode] = useState('');
+  const [useClientAddressForSupply, setUseClientAddressForSupply] = useState(true);
+  const [direccionSuministro, setDireccionSuministro] = useState({ ...DEFAULT_ADDRESS });
+  const [tipoServicio, setTipoServicio] = useState<'SOCIO' | 'USUARIO'>('USUARIO');
+  const [faseSuministro, setFaseSuministro] = useState<'MONOFASICO' | 'TRIFASICO'>('MONOFASICO');
 
-  // Reset form whenever modal opens
+  const [medidorNumero, setMedidorNumero] = useState('');
+  const [medidorMarca, setMedidorMarca] = useState('HEXING');
+  const [medidorLecturaInicial, setMedidorLecturaInicial] = useState('0');
+  const [medidorLecturaMaxima, setMedidorLecturaMaxima] = useState('99999');
+
+  const [montoInstalacion, setMontoInstalacion] = useState<string>(
+    String(settings.ventaNuevoServicio ?? 150)
+  );
+  const [metodoPago, setMetodoPago] = useState<'EFECTIVO' | 'TRANSFERENCIA' | 'TARJETA'>('EFECTIVO');
+  const [observaciones, setObservaciones] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
   useEffect(() => {
     if (isOpen) {
-      setApellidoPaterno('');
-      setApellidoMaterno('');
-      setFormData({
-        tipoPersona: 'PERSONA',
-        nombres: '',
-        apellidos: '',
-        dni: '',
-        direccion: '',
-        sector: '',
-        referenciaDireccion: '',
-        telefono: '',
-        codigoSuministro: '',
-        numeroMedidor: '',
-        tipo: 'USUARIO',
-        categoria: 'MONOFASICO',
-        montoPagado: settings?.ventaNuevoServicio || 0,
-        observacionPago: 'Venta de Nuevo Servicio de Energía',
-        tipoVia: '',
-        nombreVia: '',
-        numeroDireccion: '',
-      });
-      setSaleType('NEW_CLIENT');
-      setSelectedClientId('');
-      setClientSearchQuery('');
-      setUseExistingAddress(true);
+      setMontoInstalacion(String(settings.ventaNuevoServicio ?? 150));
     }
-  }, [isOpen, settings]);
+  }, [isOpen, settings.ventaNuevoServicio]);
 
-  const currentVentaState = useMemo(() => ({
-    saleType,
-    selectedClientId,
-    useExistingAddress,
-    apellidoPaterno,
-    apellidoMaterno,
-    formData
-  }), [saleType, selectedClientId, useExistingAddress, apellidoPaterno, apellidoMaterno, formData]);
-
-  const initialVentaState = useMemo(() => ({
-    saleType: 'NEW_CLIENT' as const,
-    selectedClientId: '',
-    useExistingAddress: true,
-    apellidoPaterno: '',
-    apellidoMaterno: '',
-    formData: {
-      tipoPersona: 'PERSONA' as const,
-      nombres: '',
-      apellidos: '',
-      dni: '',
-      direccion: '',
-      sector: '',
-      referenciaDireccion: '',
-      telefono: '',
-      codigoSuministro: '',
-      numeroMedidor: '',
-      tipo: 'USUARIO' as const,
-      categoria: 'MONOFASICO' as const,
-      montoPagado: settings?.ventaNuevoServicio || 0,
-      observacionPago: 'Venta de Nuevo Servicio de Energía',
-      tipoVia: '',
-      nombreVia: '',
-      numeroDireccion: '',
+  const suppliesByClientId = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const s of supplies) {
+      const list = map.get(s.titularActualId) ?? [];
+      list.push(s.codigoSuministro);
+      map.set(s.titularActualId, list);
     }
-  }), [settings]);
+    return map;
+  }, [supplies]);
 
-  const { isDirty: isVentaDirty } = useFormPristine(initialVentaState, currentVentaState);
+  const filteredExistingClients = useMemo(() => {
+    const q = normalizeSearchText(clientSearch);
+    if (!q) return clients.slice(0, 8);
+    return clients
+      .filter((c) => {
+        const name = normalizeSearchText(getClientDisplayName(c));
+        const dni = c.dniRuc.toLowerCase();
+        const clientSupplies = (suppliesByClientId.get(c.id) || []).join(' ').toLowerCase();
+        return name.includes(q) || dni.includes(q) || clientSupplies.includes(q);
+      })
+      .slice(0, 10);
+  }, [clients, clientSearch, suppliesByClientId]);
 
-  // Calculate Next Suministro ID automatically
-  const handleAutoGenerateSuministro = () => {
-    let maxNum = 0;
-    clients.forEach(c => {
-      const sups = c.suministros?.length ? c.suministros : [c.codigoSuministro].filter(Boolean);
-      sups.forEach(s => {
-        if (!s) return;
-        const norm = normalizeSupplyCode(s as string);
-        const match = norm.match(/SUM-(\d+)/);
-        if (match && match[1]) {
-          const num = parseInt(match[1], 10);
-          if (num > maxNum) maxNum = num;
-        }
-      });
-    });
-    const nextCode = `SUM-${String(maxNum + 1).padStart(4, '0')}`;
-    setFormData(prev => ({ ...prev, codigoSuministro: nextCode }));
-  };
-
-  const selectedClient = useMemo(() => {
-    return clients.find(c => c.id === selectedClientId);
-  }, [clients, selectedClientId]);
-
-  const filteredClients = useMemo(() => {
-    if (!clientSearchQuery.trim()) return [];
-    const query = normalizeSearchText(clientSearchQuery);
-    const filtered = clients.filter(c => {
-      const fullname = `${c.nombres} ${c.apellidos}`;
-      const legacyName = c.nombre || '';
-      const supScore = scoreClientSuppliesMatch(c.codigoSuministro, c.suministros, clientSearchQuery);
-      return (
-        supScore > 0 ||
-        normalizeSearchText(c.dni || '').includes(query) ||
-        normalizeSearchText(c.nombres || '').includes(query) ||
-        normalizeSearchText(c.apellidos || '').includes(query) ||
-        normalizeSearchText(fullname).includes(query) ||
-        normalizeSearchText(legacyName).includes(query)
-      );
-    });
-
-    // Sort: prioritize highest supply code match score, then sort alphabetically by name
-    return [...filtered].sort((a, b) => {
-      const scoreA = scoreClientSuppliesMatch(a.codigoSuministro, a.suministros, clientSearchQuery);
-      const scoreB = scoreClientSuppliesMatch(b.codigoSuministro, b.suministros, clientSearchQuery);
-      if (scoreA !== scoreB) {
-        return scoreB - scoreA;
-      }
-      const nameA = (a.nombre || `${a.nombres || ''} ${a.apellidos || ''}`).trim();
-      const nameB = (b.nombre || `${b.nombres || ''} ${b.apellidos || ''}`).trim();
-      return nameA.localeCompare(nameB, 'es', { sensitivity: 'base' });
-    });
-  }, [clients, clientSearchQuery]);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!formData.codigoSuministro) {
-      toast.error('Debe ingresar o generar un código de suministro');
-      return;
-    }
-
-    const normSupply = normalizeSupplyCode(formData.codigoSuministro);
-
-    // Validate that supply code is not already assigned to another client
-    const existingSupplyOwner = clients.find(c => {
-      const sups = c.suministros?.length ? c.suministros : [c.codigoSuministro].filter(Boolean);
-      return sups.some(s => normalizeSupplyCode(s as string) === normSupply);
-    });
-
-    if (existingSupplyOwner && (saleType === 'NEW_CLIENT' || existingSupplyOwner.id !== selectedClientId)) {
-      toast.error(`El suministro ${normSupply} ya se encuentra asignado a: ${existingSupplyOwner.nombres} ${existingSupplyOwner.apellidos}`);
-      return;
-    }
-
-    const isConfirmed = await confirm({
-      title: 'Registrar Nueva Venta de Servicio',
-      message: '¿Está seguro de que desea realizar esta acción?\n\nVerifique la información antes de continuar.',
-      confirmLabel: 'Confirmar Venta',
-      cancelLabel: 'Cancelar',
-    });
-
-    if (!isConfirmed) return;
-    
-    try {
-      let finalClientId = '';
-      let targetClientObj: Client | null = null;
-      let finalSupplyAddress = '';
-      
-      if (saleType === 'NEW_CLIENT') {
-        if (formData.tipoPersona === 'PERSONA') {
-          if (!formData.nombres.trim() || !apellidoPaterno.trim()) {
-            toast.error('Los nombres y el apellido paterno son obligatorios');
-            return;
-          }
-        } else {
-          if (!formData.nombres.trim()) {
-            toast.error('La Razón Social es obligatoria');
-            return;
-          }
-        }
-        
-        const fullApellidos = formData.tipoPersona === 'PERSONA' 
-          ? `${apellidoPaterno.trim()} ${apellidoMaterno.trim()}`.trim() 
-          : '';
-
-        const viaCombined = `${formData.tipoVia || ''} ${formData.nombreVia || ''}`.trim();
-        const constructedDireccion = `${viaCombined}${formData.numeroDireccion ? ` N° ${formData.numeroDireccion}` : ''}${formData.sector ? ` - ${formData.sector}` : ''}`;
-        finalSupplyAddress = constructedDireccion;
-
-        const newClient = await addClient({
-          nombres: normalizarNombreApellido(formData.nombres),
-          apellidos: normalizarNombreApellido(fullApellidos),
-          tipoPersona: formData.tipoPersona,
-          dni: formData.dni.trim(),
-          direccion: constructedDireccion,
-          numeroDireccion: formData.numeroDireccion,
-          referenciaDireccion: formData.referenciaDireccion,
-          telefono: formData.telefono.trim(),
-          correo: '',
-          codigoSuministro: normSupply,
-          suministros: [normSupply],
-          numeroMedidor: formData.numeroMedidor ? formData.numeroMedidor.trim() : undefined,
-          tipo: formData.tipo,
-          faseSuministro: formData.categoria,
-          estado: 'ACTIVO',
-          tipoVia: formData.tipoVia,
-          nombreVia: formData.nombreVia,
-          sector: formData.sector
-        });
-        finalClientId = newClient.id;
-        targetClientObj = newClient;
-
-        await setSupplySocioStatus(normSupply, formData.tipo === 'SOCIO', {
-          direccion: constructedDireccion,
-          sector: formData.sector,
-          referenciaDireccion: formData.referenciaDireccion,
-          tipoVia: formData.tipoVia,
-          nombreVia: formData.nombreVia,
-          numeroDireccion: formData.numeroDireccion
-        });
-      } else {
-        if (!selectedClientId) {
-          toast.error('Debe seleccionar un cliente existente');
-          return;
-        }
-        const clientObj = clients.find(c => c.id === selectedClientId);
-        if (!clientObj) {
-          toast.error('No se encontró el cliente seleccionado');
-          return;
-        }
-        
-        let targetDireccion = '';
-        let targetSector = '';
-        let targetReferencia = '';
-        let targetTipoVia = '';
-        let targetNombreVia = '';
-        let targetNumeroDireccion = '';
-
-        if (useExistingAddress) {
-          targetDireccion = clientObj.direccion || '';
-          targetSector = clientObj.sector || '';
-          targetReferencia = clientObj.referenciaDireccion || '';
-          targetTipoVia = clientObj.tipoVia || '';
-          targetNombreVia = clientObj.nombreVia || '';
-          targetNumeroDireccion = clientObj.numeroDireccion || '';
-        } else {
-          const viaCombined = `${formData.tipoVia || ''} ${formData.nombreVia || ''}`.trim();
-          targetDireccion = `${viaCombined}${formData.numeroDireccion ? ` N° ${formData.numeroDireccion}` : ''}${formData.sector ? ` - ${formData.sector}` : ''}`;
-          targetSector = formData.sector;
-          targetReferencia = formData.referenciaDireccion;
-          targetTipoVia = formData.tipoVia;
-          targetNombreVia = formData.nombreVia;
-          targetNumeroDireccion = formData.numeroDireccion;
-        }
-        finalSupplyAddress = targetDireccion;
-
-        const updatedSuministros = Array.from(new Set([...(clientObj.suministros || []), normSupply]));
-
-        await updateClient(selectedClientId, {
-          suministros: updatedSuministros,
-          numeroMedidor: formData.numeroMedidor ? formData.numeroMedidor.trim() : clientObj.numeroMedidor
-        });
-
-        await setSupplySocioStatus(normSupply, formData.tipo === 'SOCIO', {
-          direccion: targetDireccion,
-          sector: targetSector,
-          referenciaDireccion: targetReferencia,
-          tipoVia: targetTipoVia,
-          nombreVia: targetNombreVia,
-          numeroDireccion: targetNumeroDireccion
-        });
-        finalClientId = selectedClientId;
-        targetClientObj = {
-          ...clientObj,
-          suministros: updatedSuministros
-        };
-      }
-
-      // Add transaction for the sale and automatically issue/generate the official payment receipt
-      if (formData.montoPagado > 0) {
-        const newTx = await addTransaction({
-          tipo: 'INGRESO',
-          categoria: 'VENTA_SERVICIO',
-          monto: Number(formData.montoPagado),
-          descripcion: formData.observacionPago || 'Venta de Nuevo Servicio de Energía',
-          fecha: new Date().toISOString(),
-          clientId: finalClientId,
-          codigoSuministro: normSupply,
-          referencia: `Venta Suministro: ${normSupply}`,
-          comprobante: '',
-          metodoPago: 'EFECTIVO'
-        });
-
-        if (newTx && targetClientObj) {
-          generateGeneralPaymentReceiptPDF(newTx, targetClientObj, finalSupplyAddress);
-        }
-      }
-
-      toast.success('✅ Venta registrada y procesada correctamente.');
-      onSuccess?.(finalClientId, normSupply);
-      onClose();
-    } catch (error: any) {
-      toast.error(error?.message || '❌ No se pudo registrar la venta.');
-    }
-  };
+  const selectedExistingClient = useMemo(
+    () => clients.find((c) => c.id === existingClientId) ?? null,
+    [clients, existingClientId]
+  );
 
   if (!isOpen) return null;
 
+  const resetForm = () => {
+    setClientMode('NEW');
+    setClientSearch('');
+    setExistingClientId('');
+    setTipoPersona('PERSONA');
+    setNombres('');
+    setApellidoPaterno('');
+    setApellidoMaterno('');
+    setRazonSocial('');
+    setDniRuc('');
+    setTelefono('');
+    setCorreo('');
+    setConsentimientoDatos(true);
+    setDireccionCliente({ ...DEFAULT_ADDRESS });
+    setSupplyCodeMode('AUTO');
+    setManualSupplyCode('');
+    setUseClientAddressForSupply(true);
+    setDireccionSuministro({ ...DEFAULT_ADDRESS });
+    setTipoServicio('USUARIO');
+    setFaseSuministro('MONOFASICO');
+    setMedidorNumero('');
+    setMedidorMarca('HEXING');
+    setMedidorLecturaInicial('0');
+    setMedidorLecturaMaxima('99999');
+    setMontoInstalacion(String(settings.ventaNuevoServicio ?? 150));
+    setMetodoPago('EFECTIVO');
+    setObservaciones('');
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !userRole) {
+      toast.error('Sesión no válida.');
+      return;
+    }
+
+    if (clientMode === 'EXISTING') {
+      if (!selectedExistingClient) {
+        toast.error('Seleccione un cliente existente del listado.');
+        return;
+      }
+    } else {
+      const cleanDoc = dniRuc.trim();
+      if (tipoPersona === 'PERSONA' && !/^\d{8}$/.test(cleanDoc)) {
+        toast.error('El DNI para Persona Natural debe tener 8 dígitos.');
+        return;
+      }
+      if (tipoPersona === 'EMPRESA' && !/^\d{11}$/.test(cleanDoc)) {
+        toast.error('El RUC para Persona Jurídica debe tener 11 dígitos.');
+        return;
+      }
+      if (tipoPersona === 'PERSONA' && (!nombres.trim() || !apellidoPaterno.trim() || !apellidoMaterno.trim())) {
+        toast.error('Ingrese nombres, apellido paterno y apellido materno.');
+        return;
+      }
+      if (tipoPersona === 'EMPRESA' && razonSocial.trim().length < 2) {
+        toast.error('Ingrese la razón social de la empresa.');
+        return;
+      }
+      if (telefono.trim().length < 6) {
+        toast.error('Ingrese un teléfono válido (mínimo 6 dígitos).');
+        return;
+      }
+      if (!direccionCliente.nombreVia.trim() || !direccionCliente.sector.trim()) {
+        toast.error('Complete la vía y el sector de la dirección del cliente.');
+        return;
+      }
+    }
+
+    if (supplyCodeMode === 'MANUAL') {
+      const codeUpper = manualSupplyCode.trim().toUpperCase();
+      if (!SUPPLY_CODE_REGEX.test(codeUpper)) {
+        toast.error('El código de suministro debe tener 3-32 caracteres (letras, números o guiones).');
+        return;
+      }
+    }
+
+    const supplyAddr =
+      clientMode === 'EXISTING' && useClientAddressForSupply && selectedExistingClient
+        ? selectedExistingClient.direccion
+        : useClientAddressForSupply
+          ? direccionCliente
+          : direccionSuministro;
+
+    if (!supplyAddr.nombreVia.trim() || !supplyAddr.sector.trim()) {
+      toast.error('Complete la dirección del suministro.');
+      return;
+    }
+
+    if (medidorNumero.trim().length < 3 || medidorMarca.trim().length < 2) {
+      toast.error('Ingrese el número y marca del medidor.');
+      return;
+    }
+
+    const lecturaIni = Number(medidorLecturaInicial);
+    const lecturaMax = Number(medidorLecturaMaxima);
+    const monto = Number(montoInstalacion);
+
+    if (Number.isNaN(lecturaIni) || lecturaIni < 0 || Number.isNaN(lecturaMax) || lecturaMax <= 0) {
+      toast.error('La lectura inicial (>= 0) y lectura máxima (> 0) deben ser válidas.');
+      return;
+    }
+    if (Number.isNaN(monto) || monto < 0) {
+      toast.error('El monto de instalación debe ser mayor o igual a 0.');
+      return;
+    }
+
+    const displayClientName =
+      clientMode === 'EXISTING' && selectedExistingClient
+        ? getClientDisplayName(selectedExistingClient)
+        : tipoPersona === 'EMPRESA'
+          ? razonSocial.trim().toUpperCase()
+          : `${nombres.trim()} ${apellidoPaterno.trim()} ${apellidoMaterno.trim()}`.trim();
+
+    const ok = await confirm({
+      title: 'Confirmar Venta de Nuevo Servicio',
+      type: 'confirm',
+      confirmLabel: 'Registrar y Emitir Comprobante',
+      cancelLabel: 'Revisar',
+      message: (
+        <div className="space-y-1.5 text-xs">
+          <p>
+            <span className="text-slate-400">Titular:</span>{' '}
+            <strong className="text-slate-100">{displayClientName}</strong>
+          </p>
+          <p>
+            <span className="text-slate-400">Suministro:</span>{' '}
+            <strong className="text-blue-400">
+              {supplyCodeMode === 'AUTO' ? 'Correlativo automático (S-AAAA-NNNN)' : manualSupplyCode.trim().toUpperCase()}
+            </strong>{' '}
+            · {tipoServicio} · {faseSuministro}
+          </p>
+          <p>
+            <span className="text-slate-400">Medidor:</span>{' '}
+            <strong className="text-slate-100">{medidorNumero.trim().toUpperCase()}</strong> ({medidorMarca.trim()})
+          </p>
+          <p>
+            <span className="text-slate-400">Cobro total:</span>{' '}
+            <strong className="text-emerald-400">{formatCurrency(monto)}</strong> ({metodoPago})
+          </p>
+        </div>
+      ),
+    });
+
+    if (!ok) return;
+
+    setSubmitting(true);
+    try {
+      const clientAddrPayload =
+        clientMode === 'EXISTING' && selectedExistingClient
+          ? selectedExistingClient.direccion
+          : direccionCliente;
+
+      const result = await executeNewSaleTransaction(
+        {
+          clientMode,
+          existingClientId: selectedExistingClient?.id,
+          tipoPersona:
+            clientMode === 'EXISTING' && selectedExistingClient
+              ? selectedExistingClient.tipoPersona
+              : tipoPersona,
+          nombres,
+          apellidoPaterno,
+          apellidoMaterno,
+          razonSocial,
+          dniRuc:
+            clientMode === 'EXISTING' && selectedExistingClient
+              ? selectedExistingClient.dniRuc
+              : dniRuc,
+          telefono:
+            clientMode === 'EXISTING' && selectedExistingClient
+              ? selectedExistingClient.telefono
+              : telefono,
+          correo:
+            clientMode === 'EXISTING' && selectedExistingClient
+              ? selectedExistingClient.correo
+              : correo,
+          consentimientoDatos,
+          direccionCliente: clientAddrPayload,
+          supplyCodeMode,
+          manualSupplyCode,
+          useClientAddressForSupply,
+          direccionSuministro: supplyAddr,
+          tipoServicio,
+          faseSuministro,
+          medidorNumero,
+          medidorMarca,
+          medidorLecturaInicial: lecturaIni,
+          medidorLecturaMaxima: lecturaMax,
+          montoInstalacion: monto,
+          metodoPago,
+          observaciones,
+        },
+        { uid: user.uid, role: userRole, email: user.email || undefined }
+      );
+
+      generateNewServiceSalePDF({
+        comprobante: result.comprobante,
+        fechaLima: result.fechaLima,
+        clienteNombre: result.clienteNombre,
+        dniRuc:
+          clientMode === 'EXISTING' && selectedExistingClient
+            ? selectedExistingClient.dniRuc
+            : dniRuc.trim(),
+        tipoPersona:
+          clientMode === 'EXISTING' && selectedExistingClient
+            ? selectedExistingClient.tipoPersona
+            : tipoPersona,
+        tipoServicio,
+        codigoSuministro: result.codigoSuministro,
+        faseSuministro,
+        medidorNumero: medidorNumero.trim().toUpperCase(),
+        medidorMarca: medidorMarca.trim(),
+        direccionCompleta: formatStructuredAddress(supplyAddr),
+        montoTotal: monto,
+        metodoPago,
+        observaciones,
+        operadorEmail: user.email || undefined,
+      });
+
+      toast.success(
+        `Venta registrada (${result.comprobante}) — Suministro ${result.codigoSuministro} habilitado.`
+      );
+      resetForm();
+      onSuccess?.();
+      onClose();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error al registrar la venta.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto" aria-labelledby="modal-nueva-venta" role="dialog" aria-modal="true">
-      <div className="flex items-center justify-center min-h-screen px-4 pt-4 pb-20 text-center sm:p-0">
-        <div className="fixed inset-0 transition-opacity bg-slate-950/80 backdrop-blur-sm" onClick={onClose}></div>
-        <div className="relative z-10 inline-block w-full max-w-2xl text-left align-middle transition-all transform bg-[#0B0E14] border border-slate-800 rounded-xl shadow-2xl sm:my-8 text-slate-200 overflow-hidden">
-          <form onSubmit={handleSubmit}>
-            {/* MODAL HEADER */}
-            <div className="px-6 py-4 border-b border-slate-800 flex justify-between items-center bg-slate-900/60">
-              <div className="flex items-center gap-2.5">
-                <div className="p-2 bg-blue-500/10 rounded-lg text-blue-400 border border-blue-500/20">
-                  <PlusCircle className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-lg font-semibold text-white">
-                    Nueva Venta de Servicio
-                  </h3>
-                  <p className="text-xs text-slate-400">
-                    Registro de cliente, asignación de suministro y cobro por instalación
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={onClose}
-                className="text-slate-400 hover:text-slate-200 p-1.5 rounded-lg hover:bg-slate-800 transition"
-              >
-                <X className="w-5 h-5" />
-              </button>
+    <div
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6 overflow-y-auto"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div className="glass-card w-full max-w-4xl border-slate-700/80 shadow-2xl my-auto max-h-[92vh] flex flex-col">
+        {/* Header */}
+        <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-3">
+            <div className="p-2.5 rounded-lg bg-[#3B82F6]/15 border border-[#3B82F6]/30 text-[#3B82F6]">
+              <UserPlus className="w-5 h-5" />
             </div>
-            
-            <div className="px-6 py-5 space-y-6 max-h-[72vh] overflow-y-auto">
-              {/* TIPO DE CLIENTE SELECTOR */}
-              <div className="flex bg-slate-900 p-1 rounded-lg border border-slate-800">
-                <button 
-                  type="button" 
-                  onClick={() => setSaleType('NEW_CLIENT')}
-                  className={`flex-1 py-2 text-xs font-semibold rounded-md flex items-center justify-center gap-2 transition-all ${
-                    saleType === 'NEW_CLIENT' 
-                      ? 'bg-blue-600 text-white shadow-sm' 
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+            <div>
+              <h2 className="text-lg font-bold text-slate-100">Nueva Venta de Servicio</h2>
+              <p className="text-xs text-slate-400">
+                Alta atómica de cliente, suministro, medidor, historial de titularidad y comprobante
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800"
+            aria-label="Cerrar"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="flex-1 overflow-y-auto p-6 space-y-6">
+          {/* Step 1: Cliente Nuevo o Existente */}
+          <section className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
+                <User className="w-4 h-4 text-[#3B82F6]" />
+                <span>1. Titular del Servicio</span>
+              </h3>
+              <div className="inline-flex rounded-lg bg-[#0B0E14] p-1 border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setClientMode('NEW')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                    clientMode === 'NEW'
+                      ? 'bg-[#3B82F6] text-white'
+                      : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <UserPlus className="w-4 h-4" /> Cliente Nuevo
+                  Cliente Nuevo
                 </button>
-                <button 
-                  type="button" 
-                  onClick={() => setSaleType('EXISTING_CLIENT')}
-                  className={`flex-1 py-2 text-xs font-semibold rounded-md flex items-center justify-center gap-2 transition-all ${
-                    saleType === 'EXISTING_CLIENT' 
-                      ? 'bg-blue-600 text-white shadow-sm' 
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+                <button
+                  type="button"
+                  onClick={() => setClientMode('EXISTING')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+                    clientMode === 'EXISTING'
+                      ? 'bg-[#3B82F6] text-white'
+                      : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <UserCheck className="w-4 h-4" /> Cliente Existente
+                  Cliente Existente
                 </button>
               </div>
+            </div>
 
-              {saleType === 'EXISTING_CLIENT' ? (
-                <div className="space-y-3">
-                  {selectedClientId && selectedClient ? (
-                    <div className="bg-slate-900/50 p-4 rounded-lg border border-slate-800 space-y-3 relative">
-                      <div className="flex justify-between items-start">
-                        <div>
-                          <span className="text-[10px] font-bold uppercase text-blue-400 tracking-wider bg-blue-500/10 px-2 py-0.5 rounded border border-blue-500/20">
-                            Cliente Seleccionado
-                          </span>
-                          <p className="text-base font-bold text-white mt-1.5">
-                            {selectedClient.nombres} {selectedClient.apellidos}
-                          </p>
-                        </div>
-                        <Button 
-                          type="button" 
-                          variant="outline" 
-                          size="sm" 
-                          className="text-xs text-rose-400 border-rose-500/30 hover:bg-rose-500/10 hover:text-rose-300" 
-                          onClick={() => {
-                            setSelectedClientId('');
-                            setClientSearchQuery('');
-                          }}
-                        >
-                          Cambiar Cliente
-                        </Button>
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-3 text-xs text-slate-300 border-t border-slate-800/80 pt-2.5">
-                        <div>
-                          <span className="text-slate-500 block">DNI / RUC</span>
-                          <span className="font-semibold text-slate-200">{selectedClient.dni || 'No Registrado'}</span>
-                        </div>
-                        <div>
-                          <span className="text-slate-500 block">Teléfono</span>
-                          <span className="font-semibold text-slate-200">{selectedClient.telefono || 'No Registrado'}</span>
-                        </div>
-                        <div>
-                          <span className="text-slate-500 block">Condición</span>
-                          <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-semibold ${selectedClient.tipo === 'SOCIO' ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20' : 'bg-blue-500/10 text-blue-400 border border-blue-500/20'}`}>
-                            {selectedClient.tipo === 'SOCIO' ? 'Socio' : 'Usuario'}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="text-slate-500 block">Estado Actual</span>
-                          <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-semibold ${selectedClient.estado === 'ACTIVO' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'}`}>
-                            {selectedClient.estado}
-                          </span>
-                        </div>
-                        <div className="col-span-2">
-                          <span className="text-slate-500 block">Dirección Registrada</span>
-                          <span className="font-semibold text-slate-200">{selectedClient.direccion || 'Sin Dirección'}</span>
-                        </div>
-                      </div>
-
-                      {/* Existing supplies summary list */}
-                      <div className="mt-3 bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
-                        <h5 className="text-xs font-semibold text-amber-400 flex items-center gap-1.5 mb-2">
-                          <span>⚠️ Suministros Existentes ({selectedClient.suministros?.length || 0})</span>
-                        </h5>
-                        {selectedClient.suministros && selectedClient.suministros.length > 0 ? (
-                          <div className="flex flex-wrap gap-1.5">
-                            {selectedClient.suministros.map(sup => (
-                              <span key={sup} className="px-2.5 py-1 bg-slate-800 text-slate-200 font-mono text-xs rounded border border-slate-700 shadow-sm">
-                                {normalizeSupplyCode(sup)}
-                              </span>
-                            ))}
-                          </div>
-                        ) : (
-                          <p className="text-xs text-slate-400 italic">Este cliente no tiene suministros activos registrados todavía.</p>
-                        )}
-                        <p className="text-[11px] text-slate-400 mt-2 italic">
-                          Al procesar la venta, se generará y anexará un suministro adicional a este cliente.
-                        </p>
-                      </div>
-
-                      {/* Address selection for new supply of existing client */}
-                      <div className="mt-4 pt-3 border-t border-slate-800/80 space-y-3">
-                        <label className="block text-xs font-semibold uppercase text-slate-400 tracking-wider">Dirección para el Nuevo Suministro</label>
-                        <div className="grid grid-cols-2 gap-3">
-                          <button
-                            type="button"
-                            onClick={() => setUseExistingAddress(true)}
-                            className={`py-2 px-3 text-xs font-medium rounded-lg border transition ${
-                              useExistingAddress 
-                                ? 'bg-blue-600/20 border-blue-500 text-blue-400 font-semibold' 
-                                : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:bg-slate-800'
-                            }`}
-                          >
-                            Usar Misma Dirección
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setUseExistingAddress(false)}
-                            className={`py-2 px-3 text-xs font-medium rounded-lg border transition ${
-                              !useExistingAddress 
-                                ? 'bg-blue-600/20 border-blue-500 text-blue-400 font-semibold' 
-                                : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:bg-slate-800'
-                            }`}
-                          >
-                            Registrar Nueva Dirección
-                          </button>
-                        </div>
-
-                        {!useExistingAddress && (
-                          <div className="space-y-3 bg-slate-950/60 p-3.5 rounded-lg border border-slate-800 mt-3">
-                            <div className="text-xs font-bold uppercase text-blue-400 tracking-wider">Nueva Dirección Estructurada</div>
-                            
-                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                              <div>
-                                <label className="block text-xs font-medium text-slate-400">Tipo de Vía *</label>
-                                <select 
-                                  required 
-                                  value={formData.tipoVia} 
-                                  onChange={e => setFormData({...formData, tipoVia: e.target.value})} 
-                                  className="mt-1 block w-full bg-[#0B0E14] border border-slate-700 rounded-md py-1.5 px-3 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500 text-slate-200"
-                                >
-                                  <option value="">-- Seleccionar --</option>
-                                  <option value="Avenida">Avenida</option>
-                                  <option value="Calle">Calle</option>
-                                  <option value="Jirón">Jirón</option>
-                                  <option value="Pasaje">Pasaje</option>
-                                  <option value="Carretera">Carretera</option>
-                                  <option value="Prolongación">Prolongación</option>
-                                  <option value="Otros">Otros</option>
-                                </select>
-                              </div>
-                              <div className="sm:col-span-2">
-                                <label className="block text-xs font-medium text-slate-400">Nombre de la Vía *</label>
-                                <input 
-                                  type="text" 
-                                  required 
-                                  value={formData.nombreVia} 
-                                  onChange={e => setFormData({...formData, nombreVia: e.target.value})} 
-                                  placeholder="Ej: Larco, Bolognesi, etc."
-                                  className="mt-1 block w-full bg-[#0B0E14] border border-slate-700 rounded-md py-1.5 px-3 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500 text-slate-200" 
-                                />
-                              </div>
-                            </div>
-
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                              <div>
-                                <label className="block text-xs font-medium text-slate-400">N.º de Dirección *</label>
-                                <input 
-                                  type="text" 
-                                  required 
-                                  value={formData.numeroDireccion} 
-                                  onChange={e => setFormData({...formData, numeroDireccion: e.target.value})} 
-                                  placeholder="Ej: 123, S/N, Mz A Lt 5"
-                                  className="mt-1 block w-full bg-[#0B0E14] border border-slate-700 rounded-md py-1.5 px-3 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500 text-slate-200" 
-                                />
-                              </div>
-                              <div>
-                                <label className="block text-xs font-medium text-slate-400">Sector / Barrio / Urbanización *</label>
-                                <input 
-                                  type="text" 
-                                  required 
-                                  value={formData.sector} 
-                                  onChange={e => setFormData({...formData, sector: e.target.value})} 
-                                  placeholder="Ej: Sector Alto, Barrio San José"
-                                  className="mt-1 block w-full bg-[#0B0E14] border border-slate-700 rounded-md py-1.5 px-3 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500 text-slate-200" 
-                                />
-                              </div>
-                            </div>
-
-                            <div>
-                              <label className="block text-xs font-medium text-slate-400">Referencia (Opcional)</label>
-                              <input 
-                                type="text" 
-                                value={formData.referenciaDireccion} 
-                                onChange={e => setFormData({...formData, referenciaDireccion: e.target.value})} 
-                                placeholder="Ej: Costado del parque, portón azul"
-                                className="mt-1 block w-full bg-[#0B0E14] border border-slate-700 rounded-md py-1.5 px-3 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500 text-slate-200" 
-                              />
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      <label className="block text-xs font-semibold uppercase text-slate-400 tracking-wider">
-                        Buscar Cliente por Suministro, DNI o Nombre
-                      </label>
-                      <div className="relative">
-                        <input 
-                          type="text" 
-                          placeholder="Escriba DNI, Nombres, Apellidos o Suministro..." 
-                          value={clientSearchQuery} 
-                          onChange={(e) => setClientSearchQuery(e.target.value)} 
-                          className="w-full bg-[#0B0E14] border border-slate-700 rounded-lg py-2.5 pl-10 pr-4 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 text-white placeholder:text-slate-500"
-                        />
-                        <Search className="absolute left-3.5 top-3 w-4 h-4 text-slate-400" />
-                      </div>
-
-                      {/* Search Results dropdown */}
-                      {clientSearchQuery.trim() && (
-                        <div className="bg-slate-900 border border-slate-800 rounded-lg max-h-56 overflow-y-auto divide-y divide-slate-800 mt-1 shadow-xl">
-                          {filteredClients.length === 0 ? (
-                            <div className="p-4 text-center text-xs text-slate-400">
-                              No se encontraron coincidencias. Puede registrarlo como <span className="text-blue-400 font-semibold cursor-pointer underline hover:text-blue-300" onClick={() => { setSaleType('NEW_CLIENT'); setClientSearchQuery(''); }}>Cliente Nuevo</span>.
-                            </div>
-                          ) : (
-                            filteredClients.map(c => {
-                              const numSuministros = c.suministros?.length || 0;
-                              return (
-                                <div 
-                                  key={c.id} 
-                                  onClick={() => {
-                                    setSelectedClientId(c.id);
-                                    setClientSearchQuery('');
-                                  }} 
-                                  className="p-3 hover:bg-slate-800/70 transition-colors cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                                >
-                                  <div>
-                                    <div className="font-semibold text-sm text-white">
-                                      {c.nombres} {c.apellidos}
-                                    </div>
-                                    <div className="text-xs text-slate-400 flex flex-wrap gap-x-2 gap-y-0.5 mt-0.5">
-                                      <span>DNI: <strong className="text-slate-300">{c.dni || 'N/A'}</strong></span>
-                                      <span>•</span>
-                                      <span className="truncate max-w-[200px]" title={c.direccion}>Dir: {c.direccion || 'Sin dirección'}</span>
-                                    </div>
-                                  </div>
-                                  <div className="flex items-center gap-2 self-start sm:self-center">
-                                    <span className="text-[10px] bg-slate-800 px-2 py-0.5 rounded border border-slate-700 font-mono text-slate-300">
-                                      {numSuministros} sum.
-                                    </span>
-                                    <span className={`text-[10px] px-2 py-0.5 rounded font-semibold ${
-                                      c.estado === 'ACTIVO' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' :
-                                      c.estado === 'CORTADO' ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20' : 'bg-slate-500/10 text-slate-400'
-                                    }`}>
-                                      {c.estado}
-                                    </span>
-                                  </div>
-                                </div>
-                              );
-                            })
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="bg-slate-900/40 p-4 rounded-lg border border-slate-800">
-                  <div className="text-xs font-bold uppercase text-blue-400 tracking-wider border-b border-slate-800 pb-2 mb-3">
-                    Datos del Nuevo Cliente
-                  </div>
-                  <ClientFormFields
-                    values={{
-                      tipoPersona: formData.tipoPersona,
-                      nombres: formData.nombres,
-                      apellidoPaterno: apellidoPaterno,
-                      apellidoMaterno: apellidoMaterno,
-                      dni: formData.dni,
-                      tipoVia: formData.tipoVia,
-                      nombreVia: formData.nombreVia,
-                      numeroDireccion: formData.numeroDireccion,
-                      sector: formData.sector,
-                      referenciaDireccion: formData.referenciaDireccion,
-                      telefono: formData.telefono,
-                    }}
-                    onChange={updated => {
-                      if ('apellidoPaterno' in updated) {
-                        setApellidoPaterno(updated.apellidoPaterno!);
-                      }
-                      if ('apellidoMaterno' in updated) {
-                        setApellidoMaterno(updated.apellidoMaterno!);
-                      }
-                      setFormData(prev => ({
-                        ...prev,
-                        ...updated,
-                        nombres: updated.nombres !== undefined ? updated.nombres : prev.nombres
-                      }));
-                    }}
+            {clientMode === 'EXISTING' ? (
+              <div className="space-y-3 p-4 rounded-xl bg-[#0B0E14] border border-slate-800">
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={clientSearch}
+                    onChange={(e) => setClientSearch(e.target.value)}
+                    placeholder="Buscar por DNI/RUC, nombre o código de suministro..."
+                    className="w-full pl-9 pr-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-[#3B82F6]"
                   />
                 </div>
-              )}
 
-              {/* DATOS TÉCNICOS DEL SERVICIO */}
-              <div className="bg-emerald-950/20 p-4 rounded-lg border border-emerald-800/30 space-y-4">
-                <div className="text-xs font-bold uppercase text-emerald-400 tracking-wider flex items-center gap-1.5 border-b border-emerald-900/30 pb-2">
-                  <Zap className="w-4 h-4" />
-                  Datos Técnicos del Servicio
-                </div>
-                
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300">Código Suministro *</label>
-                    <div className="flex mt-1">
-                      <input 
-                        type="text" 
-                        required 
-                        value={formData.codigoSuministro} 
-                        onChange={e => setFormData({...formData, codigoSuministro: e.target.value})} 
-                        className="block w-full bg-[#0B0E14] border border-slate-700 rounded-l-lg py-2 px-3 text-sm focus:outline-none focus:ring-1 focus:ring-emerald-500 placeholder:text-slate-600 font-mono text-emerald-400 font-semibold" 
-                        placeholder="Ej: SUM-0001"
-                      />
-                      <button 
-                        type="button" 
-                        onClick={handleAutoGenerateSuministro} 
-                        className="bg-slate-800 hover:bg-slate-700 px-3.5 py-2 rounded-r-lg text-slate-200 text-xs font-medium whitespace-nowrap border border-l-0 border-slate-700 transition"
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-44 overflow-y-auto">
+                  {filteredExistingClients.map((c) => {
+                    const selected = c.id === existingClientId;
+                    const codes = suppliesByClientId.get(c.id) || [];
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => setExistingClientId(c.id)}
+                        className={`text-left p-3 rounded-lg border transition-colors ${
+                          selected
+                            ? 'bg-[#3B82F6]/15 border-[#3B82F6] text-slate-100'
+                            : 'bg-slate-900/70 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
                       >
-                        Generar
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold truncate">{getClientDisplayName(c)}</span>
+                          <Badge variant={c.tipo === 'SOCIO' ? 'success' : 'info'}>{c.tipo}</Badge>
+                        </div>
+                        <p className="text-xs text-slate-400 mt-1 font-mono">
+                          DNI/RUC: {c.dniRuc} {codes.length > 0 ? `· Sum: ${codes.join(', ')}` : ''}
+                        </p>
                       </button>
+                    );
+                  })}
+                  {filteredExistingClients.length === 0 && (
+                    <p className="text-xs text-slate-500 col-span-2 py-3 text-center">
+                      No se encontraron clientes coincidentes.
+                    </p>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4 p-4 rounded-xl bg-[#0B0E14] border border-slate-800">
+                <div className="flex flex-wrap gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setTipoPersona('PERSONA')}
+                    className={`flex items-center gap-2 px-3.5 py-2 rounded-lg border text-xs font-medium ${
+                      tipoPersona === 'PERSONA'
+                        ? 'bg-[#3B82F6]/15 border-[#3B82F6] text-[#3B82F6]'
+                        : 'bg-slate-900 border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    <User className="w-4 h-4" />
+                    <span>Persona Natural (DNI)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTipoPersona('EMPRESA')}
+                    className={`flex items-center gap-2 px-3.5 py-2 rounded-lg border text-xs font-medium ${
+                      tipoPersona === 'EMPRESA'
+                        ? 'bg-[#3B82F6]/15 border-[#3B82F6] text-[#3B82F6]'
+                        : 'bg-slate-900 border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    <Building2 className="w-4 h-4" />
+                    <span>Persona Jurídica (RUC)</span>
+                  </button>
+                </div>
+
+                {tipoPersona === 'PERSONA' ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-400 mb-1">Nombres *</label>
+                      <input
+                        type="text"
+                        required
+                        value={nombres}
+                        onChange={(e) => setNombres(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                        placeholder="Ej. Juan Carlos"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-400 mb-1">Apellido Paterno *</label>
+                      <input
+                        type="text"
+                        required
+                        value={apellidoPaterno}
+                        onChange={(e) => setApellidoPaterno(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                        placeholder="Ej. Quispe"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-400 mb-1">Apellido Materno *</label>
+                      <input
+                        type="text"
+                        required
+                        value={apellidoMaterno}
+                        onChange={(e) => setApellidoMaterno(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                        placeholder="Ej. Huamán"
+                      />
                     </div>
                   </div>
-
+                ) : (
                   <div>
-                    <label className="block text-xs font-medium text-slate-300">Número de Medidor</label>
-                    <input 
-                      type="text" 
-                      value={formData.numeroMedidor} 
-                      onChange={e => setFormData({...formData, numeroMedidor: e.target.value})} 
-                      placeholder="Ej: MED-1001 (Opcional)" 
-                      className="mt-1 block w-full bg-[#0B0E14] border border-slate-700 rounded-lg py-2 px-3 text-sm focus:outline-none focus:ring-1 focus:ring-emerald-500 placeholder:text-slate-600 text-slate-200" 
+                    <label className="block text-xs font-medium text-slate-400 mb-1">Razón Social *</label>
+                    <input
+                      type="text"
+                      required
+                      value={razonSocial}
+                      onChange={(e) => setRazonSocial(e.target.value)}
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                      placeholder="Ej. INVERSIONES COMUNALES PACCHA S.A.C."
                     />
                   </div>
+                )}
 
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1">Condición del Servicio</label>
-                    <select 
-                      value={formData.tipo} 
-                      onChange={e => setFormData({...formData, tipo: e.target.value as any})} 
-                      className="block w-full bg-[#0B0E14] border border-slate-700 rounded-lg py-2 px-3 text-xs focus:outline-none focus:ring-1 focus:ring-emerald-500 text-slate-200"
+                    <label className="block text-xs font-medium text-slate-400 mb-1">
+                      {tipoPersona === 'PERSONA' ? 'DNI (8 dígitos) *' : 'RUC (11 dígitos) *'}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={tipoPersona === 'PERSONA' ? 8 : 11}
+                      value={dniRuc}
+                      onChange={(e) => setDniRuc(e.target.value.replace(/\D/g, ''))}
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+                      placeholder={tipoPersona === 'PERSONA' ? '12345678' : '20123456789'}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-400 mb-1">Teléfono *</label>
+                    <input
+                      type="text"
+                      required
+                      value={telefono}
+                      onChange={(e) => setTelefono(e.target.value)}
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+                      placeholder="987654321"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-400 mb-1">Correo electrónico</label>
+                    <input
+                      type="email"
+                      value={correo}
+                      onChange={(e) => setCorreo(e.target.value)}
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                      placeholder="correo@ejemplo.com"
+                    />
+                  </div>
+                </div>
+
+                {/* Dirección del Titular */}
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-400 mb-1">Tipo Vía</label>
+                    <select
+                      value={direccionCliente.tipoVia}
+                      onChange={(e) =>
+                        setDireccionCliente((prev) => ({ ...prev, tipoVia: e.target.value }))
+                      }
+                      className="w-full px-2.5 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
                     >
-                      <option value="USUARIO">Solo Usuario (Tarifa Regular)</option>
-                      <option value="SOCIO">Socio Titular (Con Derechos)</option>
+                      <option value="Jr.">Jr.</option>
+                      <option value="Av.">Av.</option>
+                      <option value="Calle">Calle</option>
+                      <option value="Pasaje">Pasaje</option>
+                      <option value="Carretera">Carretera</option>
                     </select>
                   </div>
-
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-400 mb-1">Nombre de Vía *</label>
+                    <input
+                      type="text"
+                      required
+                      value={direccionCliente.nombreVia}
+                      onChange={(e) =>
+                        setDireccionCliente((prev) => ({ ...prev, nombreVia: e.target.value }))
+                      }
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                      placeholder="Ej. Progreso"
+                    />
+                  </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1">Categoría (Fase)</label>
-                    <select 
-                      value={formData.categoria} 
-                      onChange={e => setFormData({...formData, categoria: e.target.value as any})} 
-                      className="block w-full bg-[#0B0E14] border border-slate-700 rounded-lg py-2 px-3 text-xs focus:outline-none focus:ring-1 focus:ring-emerald-500 text-slate-200"
-                    >
-                      <option value="MONOFASICO">Monofásico (Doméstico)</option>
-                      <option value="TRIFASICO">Trifásico (Comercial / Industrial)</option>
-                    </select>
+                    <label className="block text-xs font-medium text-slate-400 mb-1">Número / Mz</label>
+                    <input
+                      type="text"
+                      value={direccionCliente.numeroDireccion}
+                      onChange={(e) =>
+                        setDireccionCliente((prev) => ({ ...prev, numeroDireccion: e.target.value }))
+                      }
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-400 mb-1">Sector *</label>
+                    <input
+                      type="text"
+                      required
+                      value={direccionCliente.sector}
+                      onChange={(e) =>
+                        setDireccionCliente((prev) => ({ ...prev, sector: e.target.value }))
+                      }
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                    />
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={consentimientoDatos}
+                    onChange={(e) => setConsentimientoDatos(e.target.checked)}
+                    className="rounded border-slate-600 bg-slate-900 text-[#3B82F6]"
+                  />
+                  <span>Titular otorga consentimiento para tratamiento de datos personales (Ley N° 29733).</span>
+                </label>
+              </div>
+            )}
+          </section>
+
+          {/* Step 2: Suministro & Dirección del Servicio */}
+          <section className="space-y-4">
+            <h3 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
+              <Zap className="w-4 h-4 text-[#10B981]" />
+              <span>2. Configuración del Suministro y Dirección del Servicio</span>
+            </h3>
+
+            <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-400 mb-1">
+                    Código de Suministro
+                  </label>
+                  <select
+                    value={supplyCodeMode}
+                    onChange={(e) => setSupplyCodeMode(e.target.value as 'AUTO' | 'MANUAL')}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                  >
+                    <option value="AUTO">Correlativo Automático (S-AAAA-NNNN)</option>
+                    <option value="MANUAL">Código Manual</option>
+                  </select>
+                </div>
+
+                {supplyCodeMode === 'MANUAL' && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-400 mb-1">
+                      Código Manual *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={manualSupplyCode}
+                      onChange={(e) => setManualSupplyCode(e.target.value.toUpperCase())}
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+                      placeholder="SUM-0001"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-400 mb-1">
+                    Condición del Servicio
+                  </label>
+                  <select
+                    value={tipoServicio}
+                    onChange={(e) => setTipoServicio(e.target.value as 'SOCIO' | 'USUARIO')}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                  >
+                    <option value="USUARIO">USUARIO (Tarifa Regular)</option>
+                    <option value="SOCIO">SOCIO (Tarifa Comunal)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-400 mb-1">
+                    Fase del Suministro
+                  </label>
+                  <select
+                    value={faseSuministro}
+                    onChange={(e) =>
+                      setFaseSuministro(e.target.value as 'MONOFASICO' | 'TRIFASICO')
+                    }
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                  >
+                    <option value="MONOFASICO">MONOFÁSICO</option>
+                    <option value="TRIFASICO">TRIFÁSICO (+ recargo)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-slate-800/80 space-y-3">
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={useClientAddressForSupply}
+                    onChange={(e) => setUseClientAddressForSupply(e.target.checked)}
+                    className="rounded border-slate-600 bg-slate-900 text-[#3B82F6]"
+                  />
+                  <MapPin className="w-3.5 h-3.5 text-slate-400" />
+                  <span>Usar la misma dirección principal del titular para este suministro</span>
+                </label>
+
+                {!useClientAddressForSupply && (
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-400 mb-1">Tipo Vía</label>
+                      <select
+                        value={direccionSuministro.tipoVia}
+                        onChange={(e) =>
+                          setDireccionSuministro((p) => ({ ...p, tipoVia: e.target.value }))
+                        }
+                        className="w-full px-2.5 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                      >
+                        <option value="Jr.">Jr.</option>
+                        <option value="Av.">Av.</option>
+                        <option value="Calle">Calle</option>
+                        <option value="Pasaje">Pasaje</option>
+                        <option value="Carretera">Carretera</option>
+                      </select>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-medium text-slate-400 mb-1">
+                        Nombre de Vía *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={direccionSuministro.nombreVia}
+                        onChange={(e) =>
+                          setDireccionSuministro((p) => ({ ...p, nombreVia: e.target.value }))
+                        }
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-400 mb-1">Número</label>
+                      <input
+                        type="text"
+                        value={direccionSuministro.numeroDireccion}
+                        onChange={(e) =>
+                          setDireccionSuministro((p) => ({
+                            ...p,
+                            numeroDireccion: e.target.value,
+                          }))
+                        }
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-400 mb-1">Sector *</label>
+                      <input
+                        type="text"
+                        required
+                        value={direccionSuministro.sector}
+                        onChange={(e) =>
+                          setDireccionSuministro((p) => ({ ...p, sector: e.target.value }))
+                        }
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+
+          {/* Step 3: Medidor */}
+          <section className="space-y-4">
+            <h3 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
+              <Gauge className="w-4 h-4 text-[#F59E0B]" />
+              <span>3. Medidor Eléctrico Asignado</span>
+            </h3>
+
+            <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800 grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1">
+                  Número de Medidor *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={medidorNumero}
+                  onChange={(e) => setMedidorNumero(e.target.value.toUpperCase())}
+                  className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+                  placeholder="MED-10045"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1">Marca *</label>
+                <input
+                  type="text"
+                  required
+                  value={medidorMarca}
+                  onChange={(e) => setMedidorMarca(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1">
+                  Lectura Inicial (kWh)
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  required
+                  value={medidorLecturaInicial}
+                  onChange={(e) => setMedidorLecturaInicial(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1">
+                  Lectura Máxima (Reinicio)
+                </label>
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  required
+                  value={medidorLecturaMaxima}
+                  onChange={(e) => setMedidorLecturaMaxima(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+                />
+              </div>
+            </div>
+          </section>
+
+          {/* Step 4: Detalles de Cobro */}
+          <section className="space-y-4">
+            <h3 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
+              <CreditCard className="w-4 h-4 text-[#10B981]" />
+              <span>4. Detalles de Cobro (Instalación / Trámite)</span>
+            </h3>
+
+            <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-400 mb-1">
+                    Monto de Instalación (S/) *
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    required
+                    value={montoInstalacion}
+                    onChange={(e) => setMontoInstalacion(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-emerald-400 font-semibold"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Tarifa base configurada: {formatCurrency(settings.ventaNuevoServicio)}
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-400 mb-1">
+                    Método de Pago
+                  </label>
+                  <select
+                    value={metodoPago}
+                    onChange={(e) =>
+                      setMetodoPago(e.target.value as 'EFECTIVO' | 'TRANSFERENCIA' | 'TARJETA')
+                    }
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                  >
+                    <option value="EFECTIVO">Efectivo</option>
+                    <option value="TRANSFERENCIA">Transferencia</option>
+                    <option value="TARJETA">Tarjeta / POS</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-400 mb-1">
+                    Total a Cobrar
+                  </label>
+                  <div className="px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-mono font-bold text-base tabular-nums">
+                    {formatCurrency(Number(montoInstalacion) || 0)}
                   </div>
                 </div>
               </div>
 
-              {/* DETALLES DE COBRO */}
-              <div className="bg-slate-900/40 p-4 rounded-lg border border-slate-800 space-y-3">
-                <div className="text-xs font-bold uppercase text-slate-300 tracking-wider flex items-center gap-1.5 border-b border-slate-800 pb-2">
-                  <DollarSign className="w-4 h-4 text-emerald-400" />
-                  Detalles de Cobro (Instalación / Trámite)
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-400">Monto Cobrado (S/)</label>
-                    <input 
-                      type="number" 
-                      step="0.10" 
-                      min="0" 
-                      value={formData.montoPagado} 
-                      onChange={e => setFormData({...formData, montoPagado: Number(e.target.value)})} 
-                      className="mt-1 block w-full bg-[#0B0E14] border border-slate-700 rounded-lg py-2 px-3 text-lg font-bold text-emerald-400 focus:outline-none focus:ring-1 focus:ring-emerald-500 font-mono" 
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-400">Concepto Referencial</label>
-                    <input 
-                      type="text" 
-                      value={formData.observacionPago} 
-                      onChange={e => setFormData({...formData, observacionPago: e.target.value})} 
-                      className="mt-1 block w-full bg-[#0B0E14] border border-slate-700 rounded-lg py-2 px-3 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500 text-slate-200" 
-                    />
-                  </div>
-                </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-1">Observaciones</label>
+                <input
+                  type="text"
+                  maxLength={200}
+                  value={observaciones}
+                  onChange={(e) => setObservaciones(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                  placeholder="Detalles adicionales de instalación o punto de acometida..."
+                />
               </div>
+            </div>
+          </section>
 
-            </div>
-            
-            {/* MODAL FOOTER */}
-            <div className="px-6 py-4 border-t border-slate-800 flex justify-end gap-3 bg-slate-900/70 rounded-b-xl">
-              <Button type="button" variant="cancel" onClick={onClose}>
-                Cancelar
-              </Button>
-              <Button 
-                type="submit" 
-                variant="primary" 
-                disabled={!isVentaDirty}
-                className="bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-900/20 disabled:opacity-50 disabled:cursor-not-allowed font-medium"
-              >
-                <CheckCircle className="w-4 h-4 mr-2" />
-                Registrar Venta
-              </Button>
-            </div>
-          </form>
-        </div>
+          <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-800">
+            <Button type="button" variant="outline" onClick={onClose} disabled={submitting}>
+              Cancelar
+            </Button>
+            <Button type="submit" variant="success" disabled={submitting} className="gap-2">
+              <CheckCircle2 className="w-4 h-4" />
+              <span>{submitting ? 'Procesando venta...' : 'Confirmar y Emitir Comprobante'}</span>
+            </Button>
+          </div>
+        </form>
       </div>
     </div>
   );

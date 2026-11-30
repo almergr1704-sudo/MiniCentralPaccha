@@ -1,643 +1,1356 @@
-import React, { useState, useMemo } from 'react';
-import { Plus, Users, Calendar, AlertCircle, FileText, CheckCircle, Download, XCircle, ChevronLeft, ChevronRight } from 'lucide-react';
-import { useAppContext } from '../store/AppContext';
-import { Button, Card, CardContent, Badge, CardHeader, CardTitle, Pagination } from '../components/ui';
-import { useConfirm } from '../components/ui/ConfirmDialog';
-import { format, parseISO } from 'date-fns';
-import { es } from 'date-fns/locale';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Calendar,
+  CheckCircle2,
+  ClipboardCheck,
+  Clock,
+  DollarSign,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  Gavel,
+  MapPin,
+  MessageCircle,
+  Plus,
+  Save,
+  Search,
+  ShieldAlert,
+  Users,
+  X,
+} from 'lucide-react';
 import { toast } from 'react-hot-toast';
-import { useFormPristine } from '../hooks/useFormPristine';
+import { useAuth } from '../contexts/AuthContext';
+import { isReadOnlyRole } from '../config/permissions';
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  Pagination,
+  useConfirm,
+} from '../components/ui';
+import { CollectDebtWithMoraModal } from '../components/finanzas/FinanzasModals';
+import { formatCurrency } from '../lib/utils';
+import { formatLimaDate, getLimaDateString } from '../lib/timezone';
+import { exportRowsToExcel, exportTableToPdf, maskDocumentNumber } from '../lib/exportUtils';
+import { generateMeetingMinutesPDF } from '../lib/receipts';
+import { buildAssemblyNoticeMessage, buildWhatsAppUrl } from '../lib/whatsapp';
+import {
+  ClientRecord,
+  getClientDisplayName,
+  subscribeAllClients,
+  subscribeSuppliesInfo,
+  SupplyInfoRecord,
+} from '../services/clientsService';
+import { FineRecord } from '../services/finanzasService';
+import {
+  appealFine,
+  AttendanceStatus,
+  condoneFine,
+  createMeeting,
+  finalizeMeetingTransaction,
+  MeetingRecord,
+  rejectFineAppeal,
+  saveMeetingProgress,
+  subscribeFines,
+  subscribeMeetings,
+} from '../services/reunionesService';
+import { DEFAULT_GLOBAL_SETTINGS, subscribeGlobalSettings } from '../services/settingsService';
+import { GlobalSettings } from '../schemas';
+
+const PAGE_SIZE = 25;
+
+type ReunionesTab = 'ASAMBLEAS' | 'MULTAS';
 
 export default function Reuniones() {
+  const { user, userRole } = useAuth();
   const { confirm } = useConfirm();
-  const { clients, meetings, addMeeting, updateMeeting, recordAttendance, userRole, suppliesInfo } = useAppContext();
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  const [selectedMeeting, setSelectedMeeting] = useState<string | null>(null);
-  const [attendanceFilter, setAttendanceFilter] = useState<'SOCIO' | 'TODOS'>('SOCIO');
 
-  const isClientSocio = (c: any) => {
-     return (c.suministros?.length ? c.suministros : [c.codigoSuministro]).some((sup: string) => {
-        return suppliesInfo?.find(s => s.codigo === sup)?.isSocio ?? (c.tipo === 'SOCIO');
-     }) || c.tipo === 'SOCIO';
-  };
-  
-  const socios = clients.filter(c => isClientSocio(c) && c.estado === 'ACTIVO');
+  const readOnly = isReadOnlyRole(userRole);
+  const isAdmin = userRole === 'ADMIN';
+  const canManageMeetings = userRole === 'SECRETARIO' || userRole === 'ADMIN';
+  const canCollectFines = userRole === 'TESORERO' || userRole === 'ADMIN';
 
-  const [formData, setFormData] = useState<{
-    fecha: string;
-    horaTermino: string;
-    motivo: string;
-    lugar: string;
-    temas: string;
-    invitados: 'SOCIO' | 'TODOS';
-  }>({
-    fecha: new Date().toISOString().slice(0, 16),
-    horaTermino: new Date(Date.now() + 3600000).toISOString().slice(0, 16),
-    motivo: '',
-    lugar: '',
-    temas: '',
-    invitados: 'SOCIO'
-  });
+  const [tab, setTab] = useState<ReunionesTab>('ASAMBLEAS');
+  const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
+  const [fines, setFines] = useState<FineRecord[]>([]);
+  const [clients, setClients] = useState<ClientRecord[]>([]);
+  const [supplies, setSupplies] = useState<SupplyInfoRecord[]>([]);
+  const [settings, setSettings] = useState<GlobalSettings>(DEFAULT_GLOBAL_SETTINGS);
 
-  const currentMeetingState = useMemo(() => formData, [formData]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-  const initialMeetingState = useMemo(() => ({
-    fecha: new Date().toISOString().slice(0, 16),
-    horaTermino: new Date(Date.now() + 3600000).toISOString().slice(0, 16),
-    motivo: '',
-    lugar: '',
-    temas: '',
-    invitados: 'SOCIO' as const
-  }), []);
+  // Selected meeting state & local attendance/acta buffer
+  const [selectedMeetingId, setSelectedMeetingId] = useState<string | null>(null);
+  const [draftAttendance, setDraftAttendance] = useState<Record<string, AttendanceStatus>>({});
+  const [draftActa, setDraftActa] = useState('');
+  const [attendanceSearch, setAttendanceSearch] = useState('');
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [finalizing, setFinalizing] = useState(false);
 
-  const { isDirty: isMeetingDirty } = useFormPristine(initialMeetingState, currentMeetingState);
+  // New Meeting modal
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [newFecha, setNewFecha] = useState(getLimaDateString());
+  const [newMotivo, setNewMotivo] = useState('');
+  const [newLugar, setNewLugar] = useState('Local Comunal Paccha');
+  const [newInvitados, setNewInvitados] = useState<'SOCIO' | 'TODOS'>('SOCIO');
+  const [newTemas, setNewTemas] = useState('');
+  const [creatingMeeting, setCreatingMeeting] = useState(false);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!formData.motivo) return;
-    
-    const isConfirmed = await confirm({
-      title: 'Programar Nueva Reunión / Asamblea',
-      message: `¿Está seguro de programar la reunión "${formData.motivo}" para el día ${formData.fecha.replace('T', ' ')}?`,
-      type: 'confirm',
-      confirmLabel: 'Sí, programar',
-      cancelLabel: 'Cancelar'
-    });
+  // Fines filters & modals
+  const [fineSearch, setFineSearch] = useState('');
+  const [fineStatusFilter, setFineStatusFilter] = useState<string>('TODOS');
+  const [finePage, setFinePage] = useState(1);
 
-    if (!isConfirmed) return;
+  const [collectFineTarget, setCollectFineTarget] = useState<{
+    fine: FineRecord;
+    clienteNombre: string;
+    codigoSuministro?: string;
+  } | null>(null);
+  const [appealTarget, setAppealTarget] = useState<FineRecord | null>(null);
+  const [appealDetail, setAppealDetail] = useState('');
+  const [submittingAppeal, setSubmittingAppeal] = useState(false);
 
-    try {
-      await addMeeting({
-        fecha: new Date(formData.fecha).toISOString(),
-        horaTermino: new Date(formData.horaTermino).toISOString(),
-        motivo: formData.motivo,
-        asistencia: {}, // Initialize with empty attendance
-        lugar: formData.lugar,
-        temas: formData.temas,
-        invitados: formData.invitados,
-        estado: 'PROGRAMADA'
-      });
-      
-      setIsModalOpen(false);
-      setFormData({ 
-        fecha: new Date().toISOString().slice(0, 16), 
-        horaTermino: new Date(Date.now() + 3600000).toISOString().slice(0, 16),
-        motivo: '', lugar: '', temas: '', invitados: 'SOCIO' 
-      });
-      toast.success('✅ La reunión fue programada correctamente.');
-    } catch (err: any) {
-      toast.error('❌ No se pudo guardar la información. Verifique los datos e inténtelo nuevamente.');
-    }
-  };
+  const [condoneTarget, setCondoneTarget] = useState<{
+    fine: FineRecord;
+    action: 'CONDONE' | 'REJECT';
+  } | null>(null);
+  const [condoneReason, setCondoneReason] = useState('');
+  const [submittingCondone, setSubmittingCondone] = useState(false);
 
-  const activeMeeting = meetings.find(m => m.id === selectedMeeting);
-  
-  const filteredClientsList = clients.filter(c => {
-    if (c.estado !== 'ACTIVO') return false;
-    if (!activeMeeting) return isClientSocio(c);
-    if (activeMeeting.invitados === 'TODOS') return true;
-    return isClientSocio(c);
-  }).sort((a, b) => 
-    (a.codigoSuministro || '').localeCompare(b.codigoSuministro || '', undefined, { numeric: true, sensitivity: 'base' })
-  );
+  useEffect(() => {
+    setLoading(true);
+    let rMeetings = false;
+    let rFines = false;
+    let rClients = false;
+    const checkDone = () => {
+      if (rMeetings && rFines && rClients) setLoading(false);
+    };
 
-  const [currentPage, setCurrentPage] = useState(1);
-  const [itemsPerPage, setItemsPerPage] = useState(15);
-  const totalPages = Math.ceil(filteredClientsList.length / itemsPerPage);
-  
-  const currentClientsList = filteredClientsList.slice(
-    (currentPage - 1) * itemsPerPage,
-    currentPage * itemsPerPage
-  );
-
-  React.useEffect(() => {
-    setCurrentPage(1);
-  }, [selectedMeeting]);
-
-  const handleImprimirCitaciones = () => {
-    if (!activeMeeting) return;
-    const toastId = toast.loading('Generando citaciones...');
-    try {
-      const doc = new jsPDF({ format: 'a4' });
-    
-    const fDateLong = format(parseISO(activeMeeting.fecha), "eeee, dd 'de' MMMM 'de' yyyy", { locale: es });
-    const fDate = format(parseISO(activeMeeting.fecha), "dd/MM/yyyy", { locale: es });
-    const fTime = format(parseISO(activeMeeting.fecha), "HH:mm", { locale: es });
-    const tipoReunion = activeMeeting.invitados === 'TODOS' ? 'todos los clientes' : 'socios';
-
-    let yOffset = 0;
-    const maxH = 297;
-    
-    const sortedClients = [...filteredClientsList].sort((a, b) => 
-      (a.codigoSuministro || '').localeCompare(b.codigoSuministro || '')
+    const u1 = subscribeMeetings(
+      (data) => {
+        setMeetings(data);
+        rMeetings = true;
+        checkDone();
+      },
+      (err) => {
+        setError(err.message);
+        setLoading(false);
+      }
     );
-    
-    sortedClients.forEach((client, index) => {
-      const nmb = client.nombre || `${client.nombres} ${client.apellidos}`;
-      const paragraph = `Se cita a Ud. ${nmb}, a la reunión de ${tipoReunion} de la Mini Central Hidroeléctrica Paccha, que se llevará a cabo el día ${fDateLong} a las ${fTime} en el ${activeMeeting.lugar || 'lugar de costumbre'}, con los siguientes puntos a tratar:`;
-      const temasText = activeMeeting.temas || 'No especificados';
-      const parsedTemas = temasText.split('\n').map(t => t.trim()).filter(t => t.length > 0);
-      let temasListToPrint = parsedTemas.map((t, idx) => {
-        const cleaned = t.replace(/^(\d+[\.\)\-]\s*|-\s*|\*\s*)/, '').trim();
-        return `${idx + 1}. ${cleaned}`;
-      });
-      if (temasListToPrint.length === 0) {
-        temasListToPrint = ['1. No especificados'];
+    const u2 = subscribeFines(
+      (data) => {
+        setFines(data);
+        rFines = true;
+        checkDone();
+      },
+      (err) => {
+        setError(err.message);
+        setLoading(false);
       }
-
-      // --- CALCULATE DYNAMIC HEIGHT ---
-      const testDoc = new jsPDF({ format: 'a4' });
-      testDoc.setFontSize(10);
-      testDoc.setFont('helvetica', 'normal');
-      const testDocText = testDoc.splitTextToSize(paragraph, 180);
-      let testCurrentY = 16 + (testDocText.length * 5); // 16 is paragraph start Y offset relative to block
-      temasListToPrint.forEach(tema => {
-        const lines = testDoc.splitTextToSize(tema, 170);
-        testCurrentY += lines.length * 5;
-      });
-      // final text and signature
-      const estimatedHeight = testCurrentY + 3 + 15; // + 3 for margin, + 12 for signature + margin
-      // --------------------------------
-
-      // Auto Page Break
-      if (yOffset > 0 && yOffset + estimatedHeight > maxH - 5) {
-        doc.addPage();
-        yOffset = 0;
+    );
+    const u3 = subscribeAllClients(
+      (data) => {
+        setClients(data);
+        rClients = true;
+        checkDone();
+      },
+      (err) => {
+        setError(err.message);
+        setLoading(false);
       }
+    );
+    const u4 = subscribeSuppliesInfo(setSupplies);
+    const u5 = subscribeGlobalSettings(setSettings);
 
-      // Draw dashed cut lines if not at the very top of a page
-      if (yOffset > 0) {
-        doc.setDrawColor(200);
-        doc.setLineDashPattern([2, 2], 0);
-        doc.line(10, yOffset, 200, yOffset);
-        doc.setLineDashPattern([], 0);
-        doc.setDrawColor(0);
-      }
+    return () => {
+      u1();
+      u2();
+      u3();
+      u4();
+      u5();
+    };
+  }, []);
 
-      doc.setFontSize(12);
-      doc.setFont('helvetica', 'bold');
-      doc.text('CITACIÓN A REUNIÓN', 105, yOffset + 8, { align: 'center' });
-      
-      doc.setFontSize(10);
-      doc.setFont('helvetica', 'normal');
-      
-      const docText = doc.splitTextToSize(paragraph, 180);
-      doc.text(docText, 14, yOffset + 16);
-      
-      let currentY = yOffset + 16 + (docText.length * 5);
+  // Auto-select latest meeting when available
+  useEffect(() => {
+    if (!selectedMeetingId && meetings.length > 0) {
+      setSelectedMeetingId(meetings[0].id);
+    }
+  }, [meetings, selectedMeetingId]);
 
-      temasListToPrint.forEach(tema => {
-        const lines = doc.splitTextToSize(tema, 170);
-        doc.text(lines, 20, currentY);
-        currentY += lines.length * 5;
-      });
+  const selectedMeeting = useMemo(
+    () => meetings.find((m) => m.id === selectedMeetingId) || null,
+    [meetings, selectedMeetingId]
+  );
 
-      const finalY = currentY + 3;
-      doc.text('Agradecemos su puntual asistencia.', 14, finalY);
-      
-      doc.line(80, finalY + 8, 130, finalY + 8);
-      doc.text('La Directiva', 105, finalY + 12, { align: 'center' });
+  // Sync draft attendance/acta when switching meeting
+  useEffect(() => {
+    if (selectedMeeting) {
+      setDraftAttendance(selectedMeeting.asistencia || {});
+      setDraftActa(selectedMeeting.acta || '');
+    }
+  }, [selectedMeeting?.id, selectedMeeting?.estado, selectedMeeting?.asistencia, selectedMeeting?.acta]);
 
-      yOffset = finalY + 18; // Setup for the next ticket offset
+  const clientsById = useMemo(() => {
+    const map = new Map<string, ClientRecord>();
+    for (const c of clients) map.set(c.id, c);
+    return map;
+  }, [clients]);
+
+  const suppliesByClientId = useMemo(() => {
+    const map = new Map<string, SupplyInfoRecord[]>();
+    for (const s of supplies) {
+      const list = map.get(s.titularActualId) || [];
+      list.push(s);
+      map.set(s.titularActualId, list);
+    }
+    return map;
+  }, [supplies]);
+
+  // Eligible attendees for the selected meeting
+  const eligibleInvitees = useMemo(() => {
+    if (!selectedMeeting) return [];
+    const q = attendanceSearch.trim().toLowerCase();
+    return clients
+      .filter((c) => {
+        const clientSupplies = suppliesByClientId.get(c.id) || [];
+        const hasExistingMark = Boolean(draftAttendance[c.id]);
+        if (selectedMeeting.invitados === 'SOCIO') {
+          const isSocio =
+            c.tipo === 'SOCIO' ||
+            clientSupplies.some((s) => s.isSocio && s.estado !== 'INACTIVO');
+          if (!isSocio && !hasExistingMark) return false;
+        } else {
+          const hasActiveOrSuspended = clientSupplies.some((s) => s.estado !== 'INACTIVO');
+          if (!hasActiveOrSuspended && c.estado === 'INACTIVO' && !hasExistingMark) return false;
+        }
+
+        if (!q) return true;
+        const name = getClientDisplayName(c).toLowerCase();
+        const supplyMatch = clientSupplies.some((s) =>
+          s.codigoSuministro.toLowerCase().includes(q)
+        );
+        return (
+          name.includes(q) ||
+          c.dniRuc.toLowerCase().includes(q) ||
+          supplyMatch
+        );
+      })
+      .sort((a, b) => getClientDisplayName(a).localeCompare(getClientDisplayName(b)));
+  }, [selectedMeeting, clients, suppliesByClientId, draftAttendance, attendanceSearch]);
+
+  const attendanceCounts = useMemo(() => {
+    const vals = Object.values(draftAttendance);
+    return {
+      asistio: vals.filter((v) => v === 'ASISTIO').length,
+      justificada: vals.filter((v) => v === 'FALTA_JUSTIFICADA').length,
+      injustificada: vals.filter((v) => v === 'FALTA_INJUSTIFICADA').length,
+    };
+  }, [draftAttendance]);
+
+  const filteredFines = useMemo(() => {
+    const q = fineSearch.trim().toLowerCase();
+    return fines.filter((f) => {
+      if (fineStatusFilter !== 'TODOS' && f.estadoPago !== fineStatusFilter) return false;
+      if (!q) return true;
+      const c = clientsById.get(f.clientId);
+      const clientName = (f.clientName || (c ? getClientDisplayName(c) : '')).toLowerCase();
+      return (
+        clientName.includes(q) ||
+        (f.codigoSuministro || '').toLowerCase().includes(q) ||
+        f.motivo.toLowerCase().includes(q) ||
+        (c?.dniRuc || '').toLowerCase().includes(q)
+      );
     });
+  }, [fines, fineSearch, fineStatusFilter, clientsById]);
 
-      doc.save(`Citaciones_Reunion_${activeMeeting.fecha.split('T')[0]}.pdf`);
-      toast.success('Citaciones generadas y descargadas con éxito.', { id: toastId });
-    } catch (error) {
-      console.error('Error generating invitations PDF:', error);
-      toast.error('Error al generar citaciones.', { id: toastId });
-    }
-  };
+  useEffect(() => {
+    setFinePage(1);
+  }, [fineSearch, fineStatusFilter]);
 
-  const handleFinalizarReunion = async () => {
-    if (!activeMeeting) return;
-    
-    // Check if current time is before the scheduled end time
-    if (activeMeeting.horaTermino && new Date() < new Date(activeMeeting.horaTermino)) {
-      toast.error('No se puede finalizar la reunión antes de la hora programada de término.');
-      return;
-    }
+  const totalFinePages = Math.max(1, Math.ceil(filteredFines.length / PAGE_SIZE));
+  const paginatedFines = useMemo(
+    () => filteredFines.slice((finePage - 1) * PAGE_SIZE, finePage * PAGE_SIZE),
+    [filteredFines, finePage]
+  );
 
-    const unregistered = filteredClientsList.filter(client => !activeMeeting.asistencia[client.id]);
-    
-    if (unregistered.length > 0) {
-      toast.error(`No se puede finalizar la reunión. Faltan registrar la asistencia de ${unregistered.length} persona(s).`);
-      return;
-    }
-
-    const confirmFin = await confirm({
-      title: 'Finalizar Reunión',
-      message: '¿Desea finalizar la reunión? Una vez finalizada no podrá modificar la asistencia y se emitirán multas automáticas.',
-      type: 'warning',
-      confirmLabel: 'Finalizar',
-      cancelLabel: 'Cancelar'
-    });
-    if (confirmFin) {
-        updateMeeting(activeMeeting.id, { estado: 'FINALIZADA', finalizada: true });
-    }
-  };
-
-  const handleIniciarReunion = () => {
-    if (!activeMeeting) return;
-    if (new Date() < new Date(activeMeeting.fecha)) {
-      toast.error('La hora programada para la reunión aún no ha llegado.');
-      return;
-    }
-    updateMeeting(activeMeeting.id, { estado: 'EN_CURSO' });
-  };
-
-  const handleCancelarReunion = async () => {
-    if (!activeMeeting) return;
-    if (activeMeeting.estado && activeMeeting.estado !== 'PROGRAMADA') {
-      toast.error('Solo se puede cancelar una reunión antes de que haya iniciado.');
-      return;
-    }
-    const confirmCancel = await confirm({
-      title: 'Cancelar Reunión',
-      message: '¿Desea cancelar la reunión? Esta acción no se puede deshacer.',
-      type: 'danger',
-      confirmLabel: 'Sí, cancelar',
-      cancelLabel: 'Atrás'
-    });
-    if (confirmCancel) {
-      updateMeeting(activeMeeting.id, { estado: 'CANCELADA', finalizada: true });
-    }
-  };
-
-  const handleGenerarReporteAsistencia = (meeting: typeof activeMeeting) => {
-    if (!meeting) return;
-    const toastId = toast.loading('Generando reporte de asistencia...');
+  const handleCreateMeeting = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !userRole || !canManageMeetings) return;
+    setCreatingMeeting(true);
     try {
-      const doc = new jsPDF();
-    doc.text(`Reporte de Asistencia`, 14, 20);
-    doc.setFontSize(12);
-    doc.text(`Motivo: ${meeting.motivo}`, 14, 28);
-    doc.text(`Fecha: ${format(parseISO(meeting.fecha), 'eeee, dd MMM yyyy, HH:mm', { locale: es })}`, 14, 34);
-
-    const data: any[][] = [];
-    filteredClientsList.forEach(client => {
-      const status = meeting.asistencia[client.id] || 'NO_REGISTRADO';
-      const labelStatus = 
-          status === 'ASISTIO' ? 'Asistió' :
-          status === 'FALTA_JUSTIFICADA' ? 'Falta Just.' :
-          status === 'FALTA_INJUSTIFICADA' ? 'Falta Injust.' : 'No Registrado';
-      data.push([
-        client.codigoSuministro,
-        client.nombre ? client.nombre : `${client.nombres} ${client.apellidos}`,
-        client.dni,
-        labelStatus
-      ]);
-    });
-    
-    if (data.length === 0) {
-      toast.error('No existen datos disponibles para generar el PDF.');
-      return;
-    }
-
-    autoTable(doc, {
-      startY: 42,
-      head: [['Cod.', 'Persona', 'DNI', 'Estado']],
-      body: data,
-    });
-
-      doc.save(`Reporte_Asistencia_${meeting.fecha.split('T')[0]}.pdf`);
-      toast.success('Reporte de asistencia generado y descargado con éxito.', { id: toastId });
-    } catch (error) {
-      console.error('Error generating attendance PDF:', error);
-      toast.error('Error al generar el reporte de asistencia.', { id: toastId });
+      const id = await createMeeting(
+        {
+          fecha: newFecha,
+          motivo: newMotivo,
+          lugar: newLugar,
+          invitados: newInvitados,
+          temas: newTemas,
+        },
+        { uid: user.uid, role: userRole, email: user.email || undefined }
+      );
+      toast.success('Asamblea programada correctamente.');
+      setSelectedMeetingId(id);
+      setShowCreateModal(false);
+      setNewMotivo('');
+      setNewTemas('');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error al programar asamblea.');
+    } finally {
+      setCreatingMeeting(false);
     }
   };
 
+  const handleMarkAllRemainingPresent = () => {
+    if (!selectedMeeting || selectedMeeting.estado === 'FINALIZADA' || !canManageMeetings) return;
+    setDraftAttendance((prev) => {
+      const next = { ...prev };
+      for (const c of eligibleInvitees) {
+        if (!next[c.id]) {
+          next[c.id] = 'ASISTIO';
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleSaveProgress = async () => {
+    if (!selectedMeeting || !user || !userRole || !canManageMeetings) return;
+    setSavingDraft(true);
+    try {
+      await saveMeetingProgress({
+        meeting: selectedMeeting,
+        asistencia: draftAttendance,
+        acta: draftActa,
+        estado: selectedMeeting.estado === 'PROGRAMADA' ? 'EN_CURSO' : undefined,
+        actor: { uid: user.uid, role: userRole, email: user.email || undefined },
+      });
+      toast.success('Asistencia y borrador de acta guardados.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error al guardar avance.');
+    } finally {
+      setSavingDraft(false);
+    }
+  };
+
+  const handleFinalizeMeeting = async () => {
+    if (!selectedMeeting || !user || !userRole || !canManageMeetings) return;
+    const injustCount = Object.values(draftAttendance).filter(
+      (v) => v === 'FALTA_INJUSTIFICADA'
+    ).length;
+
+    const ok = await confirm({
+      title: 'Finalizar Asamblea y Generar Multas',
+      message: `¿Confirmas cerrar definitivamente la asamblea "${selectedMeeting.motivo}"? Se generarán automáticamente ${injustCount} multa(s) por ${formatCurrency(settings.multaReunion)} c/u para las faltas injustificadas.`,
+    });
+    if (!ok) return;
+
+    setFinalizing(true);
+    try {
+      const res = await finalizeMeetingTransaction({
+        meeting: selectedMeeting,
+        asistencia: draftAttendance,
+        acta: draftActa,
+        multaReunion: settings.multaReunion,
+        clientsById,
+        suppliesByClientId,
+        actor: { uid: user.uid, role: userRole, email: user.email || undefined },
+      });
+      toast.success(
+        `Asamblea finalizada. Se emitieron ${res.generatedFinesCount} multa(s) automática(s).`
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error al finalizar asamblea.');
+    } finally {
+      setFinalizing(false);
+    }
+  };
+
+  const handleExportMeetingPdf = (meeting: MeetingRecord) => {
+    const attendanceMap = meeting.id === selectedMeeting?.id ? draftAttendance : meeting.asistencia || {};
+    const actaText = meeting.id === selectedMeeting?.id ? draftActa : meeting.acta || '';
+
+    const rows = Object.entries(attendanceMap).map(([cid, status]) => {
+      const c = clientsById.get(cid);
+      const clientSupplies = suppliesByClientId.get(cid) || [];
+      return {
+        nombre: c ? getClientDisplayName(c) : cid,
+        dniRuc: c ? maskDocumentNumber(c.dniRuc) : '—',
+        tipo: clientSupplies.some((s) => s.isSocio) || c?.tipo === 'SOCIO' ? 'SOCIO' : 'USUARIO',
+        asistencia: String(status).replace('_', ' '),
+      };
+    });
+
+    void generateMeetingMinutesPDF({
+      motivo: meeting.motivo,
+      fecha: meeting.fecha,
+      horaTermino: meeting.horaTermino,
+      lugar: meeting.lugar,
+      invitados: meeting.invitados,
+      estado: meeting.estado,
+      temas: meeting.temas,
+      acta: actaText,
+      attendanceRows: rows,
+    });
+  };
+
+  const handleSubmitAppeal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!appealTarget || !user || !userRole) return;
+    setSubmittingAppeal(true);
+    try {
+      await appealFine({
+        fine: appealTarget,
+        detalleApelacion: appealDetail,
+        actor: { uid: user.uid, role: userRole, email: user.email || undefined },
+      });
+      toast.success('Apelación registrada en estado EN REVISIÓN.');
+      setAppealTarget(null);
+      setAppealDetail('');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error al registrar apelación.');
+    } finally {
+      setSubmittingAppeal(false);
+    }
+  };
+
+  const handleSubmitCondoneOrReject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!condoneTarget || !user || !userRole || !isAdmin) return;
+    setSubmittingCondone(true);
+    try {
+      if (condoneTarget.action === 'CONDONE') {
+        await condoneFine({
+          fine: condoneTarget.fine,
+          motivoCondonacion: condoneReason,
+          actor: { uid: user.uid, role: userRole, email: user.email || undefined },
+        });
+        toast.success('Multa condonada por Administración.');
+      } else {
+        await rejectFineAppeal({
+          fine: condoneTarget.fine,
+          motivoRechazo: condoneReason,
+          actor: { uid: user.uid, role: userRole, email: user.email || undefined },
+        });
+        toast.success('Apelación rechazada; multa devuelta a PENDIENTE para cobro.');
+      }
+      setCondoneTarget(null);
+      setCondoneReason('');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error al resolver multa.');
+    } finally {
+      setSubmittingCondone(false);
+    }
+  };
+
+  const handleExportFinesExcel = () => {
+    void exportRowsToExcel(
+      filteredFines.map((f) => {
+        const c = clientsById.get(f.clientId);
+        return {
+          Fecha: formatLimaDate(f.fecha),
+          Titular: f.clientName || (c ? getClientDisplayName(c) : f.clientId),
+          Suministro: f.codigoSuministro || '—',
+          Motivo: f.motivo,
+          MontoOriginal: f.monto,
+          SaldoPendiente: f.saldo ?? f.monto,
+          EstadoPago: f.estadoPago,
+          EstadoApelacion: f.estadoApelacion,
+          DetalleApelacion: f.detalleApelacion || '',
+          MotivoCondonacion: f.motivoCondonacion || '',
+        };
+      }),
+      'MultasPaccha',
+      `Multas_Asambleas_${getLimaDateString()}.xlsx`
+    );
+  };
+
+  const handleExportFinesPdf = () => {
+    void exportTableToPdf({
+      title: 'Registro de Multas y Apelaciones — MiniHydro PACCHA',
+      subtitle: `Filtro: ${fineStatusFilter} · Total registros: ${filteredFines.length}`,
+      headers: ['Fecha', 'Titular', 'Suministro', 'Motivo', 'Monto', 'Saldo', 'Estado', 'Apelación'],
+      rows: filteredFines.map((f) => {
+        const c = clientsById.get(f.clientId);
+        return [
+          formatLimaDate(f.fecha),
+          f.clientName || (c ? getClientDisplayName(c) : f.clientId),
+          f.codigoSuministro || '—',
+          f.motivo,
+          formatCurrency(f.monto),
+          formatCurrency(f.saldo ?? f.monto),
+          f.estadoPago,
+          f.estadoApelacion,
+        ];
+      }),
+      filename: `Multas_Asambleas_${getLimaDateString()}.pdf`,
+      landscape: true,
+    });
+  };
+
+  if (loading) {
+    return (
+      <LoadingState
+        title="Cargando asambleas y multas"
+        description="Consultando sesiones comunales, asistencias y multas..."
+      />
+    );
+  }
+
+  if (error) {
+    return <ErrorState description={error} onRetry={() => window.location.reload()} />;
+  }
 
   return (
     <div className="space-y-6">
-      <div className="sm:flex sm:items-center sm:justify-between">
+      {/* Header */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold leading-7 text-slate-100 sm:truncate sm:text-3xl sm:tracking-tight">
-            Gestión de Reuniones
+          <h2 className="text-2xl font-bold text-slate-100 flex items-center gap-2.5">
+            <Calendar className="w-6 h-6 text-[#3B82F6]" />
+            <span>Reuniones, Asistencia y Multas</span>
           </h2>
-          <p className="mt-1 text-sm text-slate-400">
-            Programación de asambleas y control de asistencia (solo socios).
+          <p className="text-sm text-slate-400 mt-1">
+            Convocatorias comunales, control en tiempo real, actas PDF y gestión de multas y apelaciones.
           </p>
         </div>
-        <div className="mt-4 sm:mt-0">
-          {userRole !== 'FISCALIZADOR' && (
-            <Button onClick={() => setIsModalOpen(true)}>
-              <Plus className="-ml-1 mr-2 h-5 w-5" aria-hidden="true" />
-              Programar Reunión
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setTab('ASAMBLEAS')}
+            className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
+              tab === 'ASAMBLEAS'
+                ? 'bg-[#3B82F6] text-white'
+                : 'bg-slate-800/80 text-slate-400 hover:text-slate-100'
+            }`}
+          >
+            Asambleas ({meetings.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('MULTAS')}
+            className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
+              tab === 'MULTAS'
+                ? 'bg-[#3B82F6] text-white'
+                : 'bg-slate-800/80 text-slate-400 hover:text-slate-100'
+            }`}
+          >
+            Multas y Apelaciones ({fines.length})
+          </button>
+
+          {canManageMeetings && !readOnly && (
+            <Button size="sm" onClick={() => setShowCreateModal(true)} className="gap-1.5">
+              <Plus className="w-4 h-4" />
+              <span>Nueva Asamblea</span>
             </Button>
           )}
         </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="lg:col-span-1 space-y-4">
-          <h3 className="text-lg font-medium text-slate-100">Historial de Reuniones</h3>
-          <div className="space-y-3">
-             {meetings.length > 0 ? [...meetings].sort((a,b) => new Date(b.fecha).getTime() - new Date(a.fecha).getTime()).map(m => (
-               <Card 
-                 key={m.id} 
-                 className={`cursor-pointer transition-colors ${selectedMeeting === m.id ? 'border-blue-500 ring-1 ring-blue-500' : 'hover:border-slate-700'}`}
-                 onClick={() => setSelectedMeeting(m.id)}
-                >
-                 <CardContent className="p-4 flex items-start space-x-3">
-                    <div className="flex-shrink-0 mt-1">
-                      <Calendar className="h-5 w-5 text-slate-500" />
+      {tab === 'ASAMBLEAS' ? (
+        meetings.length === 0 ? (
+          <EmptyState
+            title="No hay asambleas registradas"
+            description="Programa la primera reunión comunal para controlar asistencia y actas."
+            actionLabel={canManageMeetings && !readOnly ? 'Programar Asamblea' : undefined}
+            onAction={canManageMeetings && !readOnly ? () => setShowCreateModal(true) : undefined}
+          />
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* Left Sidebar: Meetings List */}
+            <div className="lg:col-span-4 space-y-3">
+              {meetings.map((m) => {
+                const isSelected = m.id === selectedMeeting?.id;
+                const badgeVariant =
+                  m.estado === 'FINALIZADA'
+                    ? 'success'
+                    : m.estado === 'EN_CURSO'
+                      ? 'warning'
+                      : m.estado === 'CANCELADA'
+                        ? 'danger'
+                        : 'info';
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setSelectedMeetingId(m.id)}
+                    className={`w-full text-left p-4 rounded-xl border transition-all ${
+                      isSelected
+                        ? 'bg-[#3B82F6]/10 border-[#3B82F6]/60 shadow-lg'
+                        : 'bg-[#111622] border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="font-semibold text-sm text-slate-100 line-clamp-2">
+                        {m.motivo}
+                      </p>
+                      <Badge variant={badgeVariant}>{m.estado.replace('_', ' ')}</Badge>
                     </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
+                      <span className="font-mono flex items-center gap-1">
+                        <Clock className="w-3 h-3" />
+                        {m.fecha.slice(0, 10)}
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <MapPin className="w-3 h-3" />
+                        {m.lugar}
+                      </span>
+                      <span className="text-slate-300">
+                        {m.invitados === 'SOCIO' ? 'Solo Socios' : 'Todos'}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Right Detail: Attendance & Acta */}
+            <div className="lg:col-span-8">
+              {selectedMeeting && (
+                <Card>
+                  <CardHeader className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
                     <div>
-                      <p className="text-sm font-medium text-slate-100">{m.motivo}</p>
-                      <p className="text-xs text-slate-400">{format(parseISO(m.fecha), "dd MMM yyyy 'a las' HH:mm", { locale: es })}</p>
-                      <div className="mt-2 flex items-center space-x-2">
-                        <Badge variant="info">{Object.values(m.asistencia).filter(a => a === 'ASISTIO').length} Asistentes</Badge>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <CardTitle>{selectedMeeting.motivo}</CardTitle>
+                        <Badge
+                          variant={
+                            selectedMeeting.estado === 'FINALIZADA'
+                              ? 'success'
+                              : selectedMeeting.estado === 'EN_CURSO'
+                                ? 'warning'
+                                : 'info'
+                          }
+                        >
+                          {selectedMeeting.estado.replace('_', ' ')}
+                        </Badge>
+                      </div>
+                      <p className="text-xs text-slate-400 mt-1">
+                        Fecha: <span className="font-mono">{selectedMeeting.fecha}</span> · Lugar:{' '}
+                        {selectedMeeting.lugar} · Convocados:{' '}
+                        {selectedMeeting.invitados === 'SOCIO'
+                          ? 'Solo Socios'
+                          : 'Todos los Titulares'}
+                        {selectedMeeting.horaTermino
+                          ? ` · Término: ${selectedMeeting.horaTermino}`
+                          : ''}
+                      </p>
+                      {selectedMeeting.temas && (
+                        <p className="text-xs text-slate-300 mt-2 bg-[#0B0E14] px-3 py-2 rounded-lg border border-slate-800">
+                          <span className="text-slate-500 font-semibold">Agenda:</span>{' '}
+                          {selectedMeeting.temas}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <a
+                        href={buildWhatsAppUrl(
+                          null,
+                          buildAssemblyNoticeMessage({
+                            motivo: selectedMeeting.motivo,
+                            fecha: selectedMeeting.fecha,
+                            lugar: selectedMeeting.lugar,
+                            invitados: selectedMeeting.invitados,
+                            temas: selectedMeeting.temas,
+                            multaReunion: settings.multaReunion,
+                          })
+                        )}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 text-xs font-medium transition-colors"
+                      >
+                        <MessageCircle className="w-4 h-4" />
+                        <span>Convocar WhatsApp</span>
+                      </a>
+
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleExportMeetingPdf(selectedMeeting)}
+                        className="gap-1.5 shrink-0"
+                      >
+                        <Download className="w-4 h-4 text-blue-400" />
+                        <span>Acta PDF</span>
+                      </Button>
+                    </div>
+                  </CardHeader>
+
+                  <CardContent className="space-y-5">
+                    {/* Attendance Stats & Toolbar */}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums">
+                        <span className="text-emerald-400">
+                          Asistieron: <strong>{attendanceCounts.asistio}</strong>
+                        </span>
+                        <span className="text-amber-400">
+                          Justificadas: <strong>{attendanceCounts.justificada}</strong>
+                        </span>
+                        <span className="text-red-400">
+                          Injustificadas: <strong>{attendanceCounts.injustificada}</strong>
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={attendanceSearch}
+                            onChange={(e) => setAttendanceSearch(e.target.value)}
+                            placeholder="Filtrar asistente..."
+                            className="pl-8 pr-3 py-1.5 bg-[#0B0E14] border border-slate-700 rounded-lg text-xs text-slate-100 w-44"
+                          />
+                        </div>
+                        {canManageMeetings &&
+                          !readOnly &&
+                          selectedMeeting.estado !== 'FINALIZADA' && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={handleMarkAllRemainingPresent}
+                            >
+                              Marcar pendientes Asistió
+                            </Button>
+                          )}
                       </div>
                     </div>
-                 </CardContent>
-               </Card>
-             )) : (
-               <div className="text-center py-8 text-slate-400 bg-[#0B0E14] rounded-xl border border-slate-800">
-                 No hay reuniones programadas.
-               </div>
-             )}
-          </div>
-        </div>
 
-        <div className="lg:col-span-2">
-          {activeMeeting ? (
-            <Card>
-              <CardHeader className="bg-slate-800/50 border-b border-slate-800">
-                 <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-4">
+                    {/* Attendance Checklist */}
+                    <div className="border border-slate-800 rounded-xl overflow-hidden max-h-[360px] overflow-y-auto divide-y divide-slate-800/80">
+                      {eligibleInvitees.length === 0 ? (
+                        <div className="p-6 text-center text-xs text-slate-400">
+                          No hay convocados que coincidan con el filtro.
+                        </div>
+                      ) : (
+                        eligibleInvitees.map((c) => {
+                          const currentStatus = draftAttendance[c.id];
+                          const clientSupplies = suppliesByClientId.get(c.id) || [];
+                          const locked =
+                            !canManageMeetings ||
+                            readOnly ||
+                            selectedMeeting.estado === 'FINALIZADA' ||
+                            selectedMeeting.estado === 'CANCELADA';
+                          return (
+                            <div
+                              key={c.id}
+                              className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-[#0B0E14]/50 hover:bg-slate-800/30"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-slate-100 truncate">
+                                  {getClientDisplayName(c)}
+                                </p>
+                                <p className="text-[11px] font-mono text-slate-500">
+                                  {maskDocumentNumber(c.dniRuc)} ·{' '}
+                                  {clientSupplies.map((s) => s.codigoSuministro).join(', ') ||
+                                    'Sin suministro'}
+                                </p>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <a
+                                  href={buildWhatsAppUrl(
+                                    c.telefono,
+                                    buildAssemblyNoticeMessage({
+                                      clienteNombre: getClientDisplayName(c),
+                                      motivo: selectedMeeting.motivo,
+                                      fecha: selectedMeeting.fecha,
+                                      lugar: selectedMeeting.lugar,
+                                      invitados: selectedMeeting.invitados,
+                                      temas: selectedMeeting.temas,
+                                      multaReunion: settings.multaReunion,
+                                    })
+                                  )}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title="Enviar convocatoria por WhatsApp"
+                                  className="p-1.5 rounded-md text-emerald-400 hover:bg-emerald-500/10 transition-colors"
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
+                                </a>
+                                {(
+                                  [
+                                    ['ASISTIO', 'Asistió', 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50'],
+                                    [
+                                      'FALTA_JUSTIFICADA',
+                                      'F. Justif.',
+                                      'bg-amber-500/20 text-amber-300 border-amber-500/50',
+                                    ],
+                                    [
+                                      'FALTA_INJUSTIFICADA',
+                                      'F. Injust.',
+                                      'bg-red-500/20 text-red-300 border-red-500/50',
+                                    ],
+                                  ] as const
+                                ).map(([val, label, activeCls]) => {
+                                  const active = currentStatus === val;
+                                  return (
+                                    <button
+                                      key={val}
+                                      type="button"
+                                      disabled={locked}
+                                      onClick={() =>
+                                        setDraftAttendance((prev) => ({ ...prev, [c.id]: val }))
+                                      }
+                                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                                        active
+                                          ? activeCls
+                                          : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                                      } disabled:opacity-60`}
+                                    >
+                                      {label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    {/* Acta Editor */}
                     <div>
-                      <CardTitle>{activeMeeting.motivo}</CardTitle>
-                      <p className="text-sm text-slate-400 mt-1">
-                        {format(parseISO(activeMeeting.fecha), "eeee, dd 'de' MMMM 'de' yyyy, HH:mm", { locale: es })}
-                      </p>
+                      <label className="block text-xs font-semibold text-slate-300 mb-1.5 flex items-center gap-1.5">
+                        <FileText className="w-3.5 h-3.5 text-slate-400" />
+                        <span>Acta y Acuerdos de Asamblea</span>
+                      </label>
+                      <textarea
+                        rows={5}
+                        maxLength={10000}
+                        disabled={
+                          !canManageMeetings ||
+                          readOnly ||
+                          selectedMeeting.estado === 'FINALIZADA' ||
+                          selectedMeeting.estado === 'CANCELADA'
+                        }
+                        value={draftActa}
+                        onChange={(e) => setDraftActa(e.target.value)}
+                        placeholder="Redacte los acuerdos principales, votación y observaciones de la asamblea..."
+                        className="w-full px-3.5 py-2.5 bg-[#0B0E14] border border-slate-700 rounded-xl text-xs text-slate-100 disabled:opacity-70"
+                      />
                     </div>
-                    
-                    <div className="flex space-x-2 items-center">
-                       {activeMeeting.estado === 'CANCELADA' ? (
-                         <Badge variant="danger" className="px-3 py-2 text-sm"><XCircle className="w-4 h-4 mr-2"/> Reunión Cancelada</Badge>
-                       ) : activeMeeting.finalizada || activeMeeting.estado === 'FINALIZADA' ? (
-                         <>
-                           <Badge variant="success" className="px-3 py-2 text-sm"><CheckCircle className="w-4 h-4 mr-2"/> Reunión Finalizada</Badge>
-                           <Button variant="outline" onClick={() => handleGenerarReporteAsistencia(activeMeeting)}>
-                             <Download className="w-4 h-4 mr-2"/> Reporte
-                           </Button>
-                         </>
-                       ) : (
-                         userRole !== 'FISCALIZADOR' && (
-                           <>
-                             {(!activeMeeting.estado || activeMeeting.estado === 'PROGRAMADA') && (
-                               <Button 
-                                 onClick={handleIniciarReunion} 
-                                 className="bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 disabled:cursor-not-allowed"
-                                 disabled={new Date() < new Date(activeMeeting.fecha)}
-                                 title={new Date() < new Date(activeMeeting.fecha) ? 'La reunión aún no puede iniciar (hora programada futura)' : ''}
-                               >
-                                 Iniciar Reunión
-                               </Button>
-                             )}
-                             {activeMeeting.estado === 'EN_CURSO' && (
-                               <Button onClick={handleFinalizarReunion} variant="danger">
-                                 Finalizar
-                               </Button>
-                             )}
-                             {(!activeMeeting.estado || activeMeeting.estado === 'PROGRAMADA') && (
-                               <Button variant="outline" onClick={handleCancelarReunion} className="text-red-400 border-red-500/30 hover:bg-red-500/10 hover:text-red-300">
-                                 Cancelar
-                               </Button>
-                             )}
-                           </>
-                         )
-                       )}
-                       <Button variant="outline" onClick={handleImprimirCitaciones}>
-                         <FileText className="w-4 h-4 mr-2"/>
-                         Citaciones
-                       </Button>
-                    </div>
-                 </div>
-              </CardHeader>
-              <CardContent className="p-0">
-                {activeMeeting.estado === 'EN_CURSO' ? (
-                  <div className="bg-yellow-500/10 p-4 border-b border-yellow-500/20 flex items-start space-x-3">
-                     <AlertCircle className="h-5 w-5 text-yellow-500 mt-0.5 flex-shrink-0" />
-                     <p className="text-sm text-yellow-200/80">
-                       Marcar a una persona con <strong>"Falta Injustificada"</strong> penalizará según las reglas.
-                     </p>
-                  </div>
-                ) : (
-                  <div className="bg-blue-500/10 p-4 border-b border-blue-500/20 flex items-start space-x-3">
-                     <AlertCircle className="h-5 w-5 text-blue-500 mt-0.5 flex-shrink-0" />
-                     <p className="text-sm text-blue-200/80">
-                       {activeMeeting.estado === 'PROGRAMADA' 
-                         ? 'Debe iniciar la reunión para habilitar el registro de asistencia.' 
-                         : 'El registro de asistencia ya se ha cerrado.'}
-                     </p>
-                  </div>
-                )}
-                
-                <Pagination
-                  currentPage={currentPage}
-                  totalPages={totalPages}
-                  totalItems={filteredClientsList.length}
-                  itemsPerPage={itemsPerPage}
-                  onPageChange={setCurrentPage}
-                  onItemsPerPageChange={(items) => { setItemsPerPage(items); setCurrentPage(1); }}
-                  disableTopBorder={true}
-                />
 
+                    {/* Action Footer */}
+                    {canManageMeetings &&
+                      !readOnly &&
+                      selectedMeeting.estado !== 'FINALIZADA' &&
+                      selectedMeeting.estado !== 'CANCELADA' && (
+                        <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-800">
+                          <p className="text-[11px] text-slate-400">
+                            Multa configurada por falta injustificada:{' '}
+                            <span className="font-mono text-amber-400 font-semibold">
+                              {formatCurrency(settings.multaReunion)}
+                            </span>
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              disabled={savingDraft || finalizing}
+                              onClick={() => void handleSaveProgress()}
+                              className="gap-1.5"
+                            >
+                              <Save className="w-4 h-4" />
+                              <span>{savingDraft ? 'Guardando...' : 'Guardar Avance'}</span>
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="success"
+                              disabled={savingDraft || finalizing}
+                              onClick={() => void handleFinalizeMeeting()}
+                              className="gap-1.5"
+                            >
+                              <ClipboardCheck className="w-4 h-4" />
+                              <span>
+                                {finalizing
+                                  ? 'Finalizando...'
+                                  : 'Finalizar Asamblea y Generar Multas'}
+                              </span>
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                  </CardContent>
+                </Card>
+              )}
+            </div>
+          </div>
+        )
+      ) : (
+        /* TAB: MULTAS Y APELACIONES */
+        <Card>
+          <CardHeader className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div>
+              <CardTitle>Gestión de Multas, Apelaciones y Condonaciones</CardTitle>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Secretario apela multas · Administrador condona o rechaza · Tesorero cobra con pagos parciales.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={fineSearch}
+                  onChange={(e) => setFineSearch(e.target.value)}
+                  placeholder="Buscar titular, suministro o motivo..."
+                  className="pl-8 pr-3 py-1.5 bg-[#0B0E14] border border-slate-700 rounded-lg text-xs text-slate-100 w-56"
+                />
+              </div>
+
+              <select
+                value={fineStatusFilter}
+                onChange={(e) => setFineStatusFilter(e.target.value)}
+                className="px-2.5 py-1.5 bg-[#0B0E14] border border-slate-700 rounded-lg text-xs text-slate-100"
+              >
+                <option value="TODOS">Todos los estados</option>
+                <option value="PENDIENTE">Pendientes</option>
+                <option value="PARCIAL">Pago Parcial</option>
+                <option value="APELADA">Apeladas</option>
+                <option value="PAGADA">Pagadas</option>
+                <option value="CONDONADA">Condonadas</option>
+              </select>
+
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleExportFinesExcel}
+                className="gap-1.5"
+              >
+                <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
+                <span>Excel</span>
+              </Button>
+              <Button variant="outline" size="sm" onClick={handleExportFinesPdf} className="gap-1.5">
+                <Download className="w-4 h-4 text-blue-400" />
+                <span>PDF</span>
+              </Button>
+            </div>
+          </CardHeader>
+
+          <CardContent className="p-0">
+            {paginatedFines.length === 0 ? (
+              <div className="p-6">
+                <EmptyState
+                  title="Sin multas registradas"
+                  description="No se encontraron multas para los criterios actuales."
+                />
+              </div>
+            ) : (
+              <>
                 <div className="overflow-x-auto">
-                  <table className="min-w-full divide-y divide-slate-800">
-                    <thead className="bg-slate-800/50">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-[#0B0E14] text-slate-400 border-b border-slate-800">
                       <tr>
-                        <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-slate-400 uppercase tracking-wider">Persona</th>
-                        <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-slate-400 uppercase tracking-wider">Estado de Asistencia</th>
+                        <th className="px-4 py-3 font-semibold">Fecha</th>
+                        <th className="px-4 py-3 font-semibold">Titular / Suministro</th>
+                        <th className="px-4 py-3 font-semibold">Motivo</th>
+                        <th className="px-4 py-3 font-semibold text-right">Monto / Saldo</th>
+                        <th className="px-4 py-3 font-semibold">Apelación / Resolución</th>
+                        <th className="px-4 py-3 font-semibold">Estado</th>
+                        <th className="px-4 py-3 font-semibold text-right">Acciones</th>
                       </tr>
                     </thead>
-                    <tbody className="bg-[#0B0E14] divide-y divide-slate-800">
-                       {currentClientsList.map(socio => {
-                         const status = activeMeeting.asistencia[socio.id];
-                         return (
-                           <tr key={socio.id} className="hover:bg-slate-800/50">
-                             <td className="px-6 py-4 whitespace-nowrap">
-                               <div className="flex items-center">
-                                 <div className="flex-shrink-0 h-8 w-8 bg-blue-100 rounded-full flex items-center justify-center">
-                                   <Users className="h-4 w-4 text-blue-600" />
-                                 </div>
-                                 <div className="ml-4">
-                                   <div className="text-sm font-medium text-slate-100">{socio.nombre ? socio.nombre : `${socio.nombres} ${socio.apellidos}`} <span className="ml-2 text-xs text-slate-400">({socio.tipo})</span></div>
-                                   <div className="text-xs text-slate-400">{socio.codigoSuministro}</div>
-                                 </div>
-                               </div>
-                             </td>
-                             <td className="px-6 py-4 whitespace-nowrap">
-                               <div className="flex space-x-2">
-                                  {(activeMeeting.finalizada || userRole === 'FISCALIZADOR' || activeMeeting.estado !== 'EN_CURSO') ? (
-                                    <span className={`px-3 py-1 text-xs font-medium rounded-full ${
-                                      status === 'ASISTIO' ? 'bg-emerald-500/20 text-emerald-400' :
-                                      status === 'FALTA_JUSTIFICADA' ? 'bg-amber-500/20 text-amber-400' :
-                                      status === 'FALTA_INJUSTIFICADA' ? 'bg-red-500/20 text-red-400' : 'bg-slate-800 text-slate-400'
-                                    }`}>
-                                      {status === 'ASISTIO' ? 'Asistió' :
-                                       status === 'FALTA_JUSTIFICADA' ? 'Falta Justificada' :
-                                       status === 'FALTA_INJUSTIFICADA' ? 'Falta Injustificada' : 'Sin Marcar'}
-                                    </span>
-                                  ) : (
-                                    <>
-                                      <button
-                                        onClick={() => recordAttendance(activeMeeting.id, socio.id, 'ASISTIO')}
-                                        className={`px-3 py-1 text-xs font-medium rounded-full transition-colors ${
-                                          status === 'ASISTIO' ? 'bg-emerald-500/20 text-emerald-400 ring-1 ring-emerald-500/50' : 'bg-slate-800 text-slate-400 hover:bg-slate-700'
-                                        }`}
-                                      >
-                                        Asistió
-                                      </button>
-                                      <button
-                                        onClick={() => recordAttendance(activeMeeting.id, socio.id, 'FALTA_JUSTIFICADA')}
-                                        className={`px-3 py-1 text-xs font-medium rounded-full transition-colors ${
-                                          status === 'FALTA_JUSTIFICADA' ? 'bg-amber-500/20 text-amber-400 ring-1 ring-amber-500/50' : 'bg-slate-800 text-slate-400 hover:bg-slate-700'
-                                        }`}
-                                      >
-                                        Falta Justificada
-                                      </button>
-                                      <button
-                                        onClick={() => recordAttendance(activeMeeting.id, socio.id, 'FALTA_INJUSTIFICADA')}
-                                        className={`px-3 py-1 text-xs font-medium rounded-full transition-colors ${
-                                          status === 'FALTA_INJUSTIFICADA' ? 'bg-red-500/20 text-red-400 ring-1 ring-red-500/50' : 'bg-slate-800 text-slate-400 hover:bg-slate-700'
-                                        }`}
-                                      >
-                                        Injustificada (Multa)
-                                      </button>
-                                    </>
+                    <tbody className="divide-y divide-slate-800/80">
+                      {paginatedFines.map((f) => {
+                        const c = clientsById.get(f.clientId);
+                        const clientName = f.clientName || (c ? getClientDisplayName(c) : f.clientId);
+                        const saldoActual = Number(f.saldo ?? f.monto ?? 0);
+                        const payable =
+                          f.estadoPago === 'PENDIENTE' ||
+                          f.estadoPago === 'PARCIAL' ||
+                          f.estadoPago === 'APELADA';
+
+                        const statusVariant =
+                          f.estadoPago === 'PAGADA' || f.estadoPago === 'PAGADO'
+                            ? 'success'
+                            : f.estadoPago === 'CONDONADA' || f.estadoPago === 'EXONERADO'
+                              ? 'info'
+                              : f.estadoPago === 'APELADA'
+                                ? 'warning'
+                                : 'danger';
+
+                        return (
+                          <tr key={f.id} className="hover:bg-slate-800/35 transition-colors">
+                            <td className="px-4 py-3 font-mono text-slate-300">
+                              {formatLimaDate(f.fecha)}
+                            </td>
+                            <td className="px-4 py-3">
+                              <p className="font-semibold text-slate-100">{clientName}</p>
+                              <p className="text-[11px] font-mono text-slate-500">
+                                {f.codigoSuministro || 'Sin suministro'}
+                              </p>
+                            </td>
+                            <td className="px-4 py-3 text-slate-300 max-w-xs">{f.motivo}</td>
+                            <td className="px-4 py-3 text-right font-mono tabular-nums">
+                              <p className="text-slate-200 font-semibold">
+                                {formatCurrency(saldoActual)}
+                              </p>
+                              {saldoActual !== f.monto && (
+                                <p className="text-[11px] text-slate-500">
+                                  de {formatCurrency(f.monto)}
+                                </p>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 max-w-xs">
+                              <p className="text-slate-300 text-[11px]">
+                                {f.estadoApelacion !== 'NINGUNA'
+                                  ? `Apelación: ${f.estadoApelacion}`
+                                  : '—'}
+                              </p>
+                              {f.detalleApelacion && (
+                                <p className="text-[11px] text-amber-300 truncate">
+                                  {f.detalleApelacion}
+                                </p>
+                              )}
+                              {f.motivoCondonacion && (
+                                <p className="text-[11px] text-blue-300 truncate">
+                                  {f.motivoCondonacion}
+                                </p>
+                              )}
+                            </td>
+                            <td className="px-4 py-3">
+                              <Badge variant={statusVariant}>{f.estadoPago}</Badge>
+                            </td>
+                            <td className="px-4 py-3">
+                              <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                                {canCollectFines && !readOnly && payable && saldoActual > 0 && (
+                                  <Button
+                                    size="sm"
+                                    variant="success"
+                                    onClick={() =>
+                                      setCollectFineTarget({
+                                        fine: f,
+                                        clienteNombre: clientName,
+                                        codigoSuministro: f.codigoSuministro,
+                                      })
+                                    }
+                                    className="gap-1"
+                                  >
+                                    <DollarSign className="w-3.5 h-3.5" />
+                                    <span>Cobrar</span>
+                                  </Button>
+                                )}
+
+                                {canManageMeetings &&
+                                  !readOnly &&
+                                  f.estadoPago === 'PENDIENTE' && (
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      onClick={() => {
+                                        setAppealTarget(f);
+                                        setAppealDetail('');
+                                      }}
+                                      className="gap-1"
+                                    >
+                                      <Gavel className="w-3.5 h-3.5 text-amber-400" />
+                                      <span>Apelar</span>
+                                    </Button>
                                   )}
-                               </div>
-                             </td>
-                           </tr>
-                         )
-                       })}
+
+                                {isAdmin && payable && (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => {
+                                      setCondoneTarget({ fine: f, action: 'CONDONE' });
+                                      setCondoneReason('');
+                                    }}
+                                    className="gap-1"
+                                  >
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                                    <span>Condonar</span>
+                                  </Button>
+                                )}
+
+                                {isAdmin && f.estadoPago === 'APELADA' && (
+                                  <Button
+                                    size="sm"
+                                    variant="danger"
+                                    onClick={() => {
+                                      setCondoneTarget({ fine: f, action: 'REJECT' });
+                                      setCondoneReason('');
+                                    }}
+                                    className="gap-1"
+                                  >
+                                    <ShieldAlert className="w-3.5 h-3.5" />
+                                    <span>Rechazar</span>
+                                  </Button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
-
-                {/* Pagination Controls */}
                 <Pagination
-                  currentPage={currentPage}
-                  totalPages={totalPages}
-                  totalItems={filteredClientsList.length}
-                  itemsPerPage={itemsPerPage}
-                  onPageChange={setCurrentPage}
-                  onItemsPerPageChange={(items) => { setItemsPerPage(items); setCurrentPage(1); }}
+                  currentPage={finePage}
+                  totalPages={totalFinePages}
+                  totalItems={filteredFines.length}
+                  itemsPerPage={PAGE_SIZE}
+                  onPageChange={setFinePage}
                 />
-              </CardContent>
-            </Card>
-          ) : (
-             <div className="h-full flex flex-col items-center justify-center bg-[#0B0E14] border border-slate-800 rounded-xl border-dashed py-12">
-                <Calendar className="h-12 w-12 text-slate-600 mb-3" />
-                <h3 className="text-lg font-medium text-slate-100">Ninguna reunión seleccionada</h3>
-                <p className="text-slate-400 mt-1">Selecciona una reunión de la lista para gestionar la asistencia.</p>
-             </div>
-          )}
-        </div>
-      </div>
+              </>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
-      {/* Modal Add Meeting */}
-      {isModalOpen && (
-        <div className="fixed inset-0 z-50 overflow-y-auto" aria-labelledby="modal-title" role="dialog" aria-modal="true">
-          <div className="flex items-end justify-center min-h-screen pt-4 px-4 pb-20 text-center sm:block sm:p-0">
-            <div className="fixed inset-0 bg-slate-900 bg-opacity-75 transition-opacity" onClick={() => setIsModalOpen(false)}></div>
-            <span className="hidden sm:inline-block sm:align-middle sm:h-screen" aria-hidden="true">&#8203;</span>
-            <div className="relative z-10 inline-block align-bottom bg-[#0B0E14] rounded-lg text-left overflow-hidden shadow-xl transform transition-all sm:my-8 sm:align-middle sm:max-w-md sm:w-full">
-              <form onSubmit={handleSubmit}>
-                <div className="bg-[#0B0E14] px-4 pt-5 pb-4 sm:p-6 sm:pb-4">
-                  <h3 className="text-lg leading-6 font-medium text-slate-100" id="modal-title">
-                    Programar Asamblea / Reunión
-                  </h3>
-                  <div className="mt-4 space-y-4">
-                    <div className="grid grid-cols-2 gap-4">
-                      <div>
-                        <label className="block text-sm font-medium text-slate-300">Fecha y Hora de Inicio</label>
-                        <input 
-                          type="datetime-local" 
-                          required 
-                          value={formData.fecha} 
-                          onChange={e => setFormData({...formData, fecha: e.target.value})} 
-                          className="mt-1 block w-full border border-slate-700 rounded-md shadow-sm py-2 px-3 focus:ring-blue-500 focus:border-blue-500 sm:text-sm bg-[#0B0E14] text-slate-100" 
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-sm font-medium text-slate-300">Fecha y Hora de Término</label>
-                        <input 
-                          type="datetime-local" 
-                          required 
-                          value={formData.horaTermino} 
-                          onChange={e => setFormData({...formData, horaTermino: e.target.value})} 
-                          className="mt-1 block w-full border border-slate-700 rounded-md shadow-sm py-2 px-3 focus:ring-blue-500 focus:border-blue-500 sm:text-sm bg-[#0B0E14] text-slate-100" 
-                        />
-                      </div>
-                    </div>
-                    <div>
-                      <label className="block text-sm font-medium text-slate-300">Motivo de la Reunión</label>
-                      <input
-                        type="text"
-                        required
-                        placeholder="Ej. Asamblea General Ordinaria"
-                        value={formData.motivo} 
-                        onChange={e => setFormData({...formData, motivo: e.target.value})} 
-                        className="mt-1 block w-full border border-slate-700 rounded-md shadow-sm py-2 px-3 focus:ring-blue-500 focus:border-blue-500 sm:text-sm bg-[#0B0E14] text-slate-100 placeholder-slate-500" 
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-sm font-medium text-slate-300">Lugar</label>
-                      <input
-                        type="text"
-                        required
-                        placeholder="Ej. Local Comunal"
-                        value={formData.lugar} 
-                        onChange={e => setFormData({...formData, lugar: e.target.value})} 
-                        className="mt-1 block w-full border border-slate-700 rounded-md shadow-sm py-2 px-3 focus:ring-blue-500 focus:border-blue-500 sm:text-sm bg-[#0B0E14] text-slate-100 placeholder-slate-500" 
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-sm font-medium text-slate-300">Temas a tratar</label>
-                      <textarea
-                        required
-                        rows={3}
-                        placeholder="Ej. 1. Balance anual&#10;2. Elecciones"
-                        value={formData.temas} 
-                        onChange={e => setFormData({...formData, temas: e.target.value})} 
-                        className="mt-1 block w-full border border-slate-700 rounded-md shadow-sm py-2 px-3 focus:ring-blue-500 focus:border-blue-500 sm:text-sm bg-[#0B0E14] text-slate-100 placeholder-slate-500" 
-                      ></textarea>
-                    </div>
-                    <div>
-                      <label className="block text-sm font-medium text-slate-300">Invitados</label>
-                      <select
-                        value={formData.invitados} 
-                        onChange={e => setFormData({...formData, invitados: e.target.value as 'SOCIO' | 'TODOS'})} 
-                        className="mt-1 block w-full border border-slate-700 rounded-md shadow-sm py-2 px-3 focus:ring-blue-500 focus:border-blue-500 sm:text-sm bg-[#0B0E14] text-slate-100" 
-                      >
-                        <option value="SOCIO">Solo Socios</option>
-                        <option value="TODOS">Todos los Clientes</option>
-                      </select>
-                    </div>
-                  </div>
-                </div>
-                <div className="bg-slate-800/50 px-4 py-3 sm:px-6 sm:flex sm:flex-row-reverse gap-3">
-                  <Button 
-                    type="submit" 
-                    variant="primary" 
-                    disabled={!isMeetingDirty}
-                    className="w-full sm:ml-3 sm:w-auto disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    Crear Reunión
-                  </Button>
-                  <Button type="button" variant="cancel" onClick={() => setIsModalOpen(false)} className="mt-3 w-full sm:mt-0 sm:w-auto">Cancelar</Button>
-                </div>
-              </form>
+      {/* New Meeting Modal */}
+      {showCreateModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-[#111622] border border-slate-800 shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Users className="w-5 h-5 text-[#3B82F6]" />
+                <h3 className="text-base font-bold text-slate-100">Programar Asamblea Comunal</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
+
+            <form onSubmit={(e) => void handleCreateMeeting(e)} className="p-6 space-y-4 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-400 mb-1">Fecha *</label>
+                  <input
+                    type="date"
+                    required
+                    value={newFecha}
+                    onChange={(e) => setNewFecha(e.target.value)}
+                    className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Convocatoria *</label>
+                  <select
+                    value={newInvitados}
+                    onChange={(e) => setNewInvitados(e.target.value as 'SOCIO' | 'TODOS')}
+                    className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100"
+                  >
+                    <option value="SOCIO">Solo Socios</option>
+                    <option value="TODOS">Todos (Socios y Usuarios)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">Motivo / Título de Asamblea *</label>
+                <input
+                  type="text"
+                  required
+                  minLength={3}
+                  maxLength={200}
+                  value={newMotivo}
+                  onChange={(e) => setNewMotivo(e.target.value)}
+                  placeholder="Ej. Asamblea General Ordinaria de Noviembre"
+                  className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">Lugar *</label>
+                <input
+                  type="text"
+                  required
+                  minLength={2}
+                  maxLength={150}
+                  value={newLugar}
+                  onChange={(e) => setNewLugar(e.target.value)}
+                  className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">Temas / Agenda</label>
+                <textarea
+                  rows={3}
+                  maxLength={1500}
+                  value={newTemas}
+                  onChange={(e) => setNewTemas(e.target.value)}
+                  placeholder="Puntos de agenda a tratar..."
+                  className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                <Button type="button" variant="outline" onClick={() => setShowCreateModal(false)}>
+                  Cancelar
+                </Button>
+                <Button type="submit" disabled={creatingMeeting}>
+                  {creatingMeeting ? 'Creando...' : 'Programar Asamblea'}
+                </Button>
+              </div>
+            </form>
           </div>
         </div>
       )}
+
+      {/* Appeal Fine Modal (SECRETARIO / ADMIN) */}
+      {appealTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md rounded-2xl bg-[#111622] border border-slate-800 shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Gavel className="w-5 h-5 text-amber-400" />
+                <h3 className="text-base font-bold text-slate-100">Registrar Apelación de Multa</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAppealTarget(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleSubmitAppeal(e)} className="p-6 space-y-4 text-xs">
+              <div className="p-3 rounded-lg bg-[#0B0E14] border border-slate-800 space-y-1">
+                <p className="font-semibold text-slate-100">
+                  {appealTarget.clientName || appealTarget.clientId}
+                </p>
+                <p className="text-slate-400">
+                  Multa: <span className="font-mono">{formatCurrency(appealTarget.monto)}</span> ·{' '}
+                  {appealTarget.motivo}
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">
+                  Sustento / Justificación de Apelación *
+                </label>
+                <textarea
+                  rows={3}
+                  required
+                  minLength={8}
+                  maxLength={500}
+                  value={appealDetail}
+                  onChange={(e) => setAppealDetail(e.target.value)}
+                  placeholder="Ej. Presentó certificado médico / justificación aprobada por junta..."
+                  className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2">
+                <Button type="button" variant="outline" onClick={() => setAppealTarget(null)}>
+                  Cancelar
+                </Button>
+                <Button type="submit" disabled={submittingAppeal}>
+                  {submittingAppeal ? 'Enviando...' : 'Enviar Apelación a Revisión'}
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Condone / Reject Appeal Modal (ADMIN ONLY) */}
+      {condoneTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md rounded-2xl bg-[#111622] border border-slate-800 shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-100">
+                {condoneTarget.action === 'CONDONE'
+                  ? 'Aprobar Condonación de Multa'
+                  : 'Rechazar Apelación de Multa'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setCondoneTarget(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => void handleSubmitCondoneOrReject(e)}
+              className="p-6 space-y-4 text-xs"
+            >
+              <div className="p-3 rounded-lg bg-[#0B0E14] border border-slate-800 space-y-1">
+                <p className="font-semibold text-slate-100">
+                  {condoneTarget.fine.clientName || condoneTarget.fine.clientId}
+                </p>
+                <p className="text-slate-400">
+                  Saldo actual:{' '}
+                  <span className="font-mono text-amber-300">
+                    {formatCurrency(condoneTarget.fine.saldo ?? condoneTarget.fine.monto)}
+                  </span>
+                </p>
+                {condoneTarget.fine.detalleApelacion && (
+                  <p className="text-slate-300 mt-1">
+                    Apelación: {condoneTarget.fine.detalleApelacion}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">
+                  {condoneTarget.action === 'CONDONE'
+                    ? 'Motivo obligatorio de condonación (ADMIN) *'
+                    : 'Motivo de rechazo *'}
+                </label>
+                <textarea
+                  rows={3}
+                  required
+                  minLength={5}
+                  maxLength={450}
+                  value={condoneReason}
+                  onChange={(e) => setCondoneReason(e.target.value)}
+                  placeholder="Describa la resolución administrativa..."
+                  className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2">
+                <Button type="button" variant="outline" onClick={() => setCondoneTarget(null)}>
+                  Cancelar
+                </Button>
+                <Button
+                  type="submit"
+                  variant={condoneTarget.action === 'CONDONE' ? 'success' : 'danger'}
+                  disabled={submittingCondone}
+                >
+                  {submittingCondone
+                    ? 'Procesando...'
+                    : condoneTarget.action === 'CONDONE'
+                      ? 'Confirmar Condonación'
+                      : 'Rechazar y Mantener Cobro'}
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Collect Fine Payment Modal (TESORERO / ADMIN) */}
+      <CollectDebtWithMoraModal
+        isOpen={Boolean(collectFineTarget)}
+        onClose={() => setCollectFineTarget(null)}
+        targetType="MULTA"
+        consumption={null}
+        fine={collectFineTarget?.fine || null}
+        clienteNombre={collectFineTarget?.clienteNombre || ''}
+        codigoSuministro={collectFineTarget?.codigoSuministro}
+        settings={settings}
+      />
     </div>
   );
 }

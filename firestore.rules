@@ -1,8 +1,643 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // Global default deny
     match /{document=**} {
-      allow read, write: if true;
+      allow read, write: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Primitivas y Helpers RBAC (Custom Claim: request.auth.token.role)
+    // -----------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function role() {
+      return isSignedIn() && ('role' in request.auth.token) ? request.auth.token.role : '';
+    }
+
+    function hasRole(allowed) {
+      return isSignedIn() && role() in allowed;
+    }
+
+    function isAdmin() {
+      return hasRole(['ADMIN']);
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isNonNegNumber(val) {
+      return (val is int || val is float) && val >= 0;
+    }
+
+    function txMonth(data) {
+      return ('mes' in data && data.mes is string && data.mes.matches('^\\d{4}-(0[1-9]|1[0-2])$'))
+        ? data.mes
+        : (data.fecha.split('-')[0] + '-' + data.fecha.split('-')[1]);
+    }
+
+    function fechaMonth(fecha) {
+      return fecha.split('-')[0] + '-' + fecha.split('-')[1];
+    }
+
+    function isMonthClosed(ym) {
+      return exists(/databases/$(database)/documents/cierres/$(ym))
+        && get(/databases/$(database)/documents/cierres/$(ym)).data.estado == 'CERRADO';
+    }
+
+    function isValidAddress(addr) {
+      return addr is map
+        && addr.keys().hasAll(['tipoVia', 'nombreVia', 'numeroDireccion', 'sector'])
+        && addr.keys().hasOnly(['tipoVia', 'nombreVia', 'numeroDireccion', 'sector', 'referenciaDireccion'])
+        && addr.tipoVia is string && addr.tipoVia.size() >= 1 && addr.tipoVia.size() <= 40
+        && addr.nombreVia is string && addr.nombreVia.size() >= 1 && addr.nombreVia.size() <= 120
+        && addr.numeroDireccion is string && addr.numeroDireccion.size() <= 30
+        && addr.sector is string && addr.sector.size() >= 1 && addr.sector.size() <= 80
+        && (!('referenciaDireccion' in addr) || (addr.referenciaDireccion is string && addr.referenciaDireccion.size() <= 200));
+    }
+
+    // -----------------------------------------------------------------------
+    // Validación por Entidad
+    // -----------------------------------------------------------------------
+    function isValidClient(data) {
+      return data.keys().hasAll(['tipoPersona', 'dniRuc', 'telefono', 'direccion', 'tipo', 'estado', 'consentimientoDatos', 'fechaRegistro', 'createdByUid'])
+        && data.keys().hasOnly(['tipoPersona', 'nombres', 'apellidos', 'razonSocial', 'dniRuc', 'telefono', 'correo', 'direccion', 'tipo', 'estado', 'consentimientoDatos', 'consentimientoFecha', 'fechaRegistro', 'preCorteFechaNotificacion', 'preCorteFechaLimite', 'preCorteObservacion', 'preCorteNotificadoPorUid', 'createdByUid'])
+        && data.tipoPersona in ['PERSONA', 'EMPRESA']
+        && data.dniRuc is string && data.dniRuc.matches('^([0-9]{8}|[0-9]{11})$')
+        && data.telefono is string && data.telefono.size() >= 6 && data.telefono.size() <= 20
+        && (!('correo' in data) || (data.correo is string && data.correo.size() <= 120))
+        && (!('nombres' in data) || (data.nombres is string && data.nombres.size() <= 100))
+        && (!('apellidos' in data) || (data.apellidos is string && data.apellidos.size() <= 120))
+        && (!('razonSocial' in data) || (data.razonSocial is string && data.razonSocial.size() <= 180))
+        && isValidAddress(data.direccion)
+        && data.tipo in ['SOCIO', 'USUARIO']
+        && data.estado in ['ACTIVO', 'INACTIVO', 'PRE_CORTE', 'CORTADO']
+        && data.consentimientoDatos is bool
+        && (!('consentimientoFecha' in data) || (data.consentimientoFecha is string && data.consentimientoFecha.size() <= 40))
+        && data.fechaRegistro is string && data.fechaRegistro.size() >= 10 && data.fechaRegistro.size() <= 40
+        && (!('preCorteFechaNotificacion' in data) || (data.preCorteFechaNotificacion is string && data.preCorteFechaNotificacion.size() <= 40))
+        && (!('preCorteFechaLimite' in data) || (data.preCorteFechaLimite is string && data.preCorteFechaLimite.size() <= 40))
+        && (!('preCorteObservacion' in data) || (data.preCorteObservacion is string && data.preCorteObservacion.size() <= 300))
+        && (!('preCorteNotificadoPorUid' in data) || isValidId(data.preCorteNotificadoPorUid))
+        && isValidId(data.createdByUid);
+    }
+
+    function isValidSupply(data, codigo) {
+      return codigo is string && codigo.matches('^[A-Z0-9-]{3,32}$')
+        && data.keys().hasAll(['codigoSuministro', 'titularActualId', 'faseSuministro', 'isSocio', 'direccionPropia', 'estado', 'fechaCreacion', 'actualizadoEn', 'createdByUid'])
+        && data.keys().hasOnly(['codigoSuministro', 'titularActualId', 'faseSuministro', 'isSocio', 'fechaSocio', 'direccionPropia', 'medidorActualId', 'estado', 'fechaCreacion', 'actualizadoEn', 'preCorteFechaNotificacion', 'preCorteFechaLimite', 'preCorteObservacion', 'preCorteNotificadoPorUid', 'createdByUid'])
+        && data.codigoSuministro == codigo
+        && isValidId(data.titularActualId)
+        && data.faseSuministro in ['MONOFASICO', 'TRIFASICO']
+        && data.isSocio is bool
+        && (!('fechaSocio' in data) || (data.fechaSocio is string && data.fechaSocio.size() <= 40))
+        && isValidAddress(data.direccionPropia)
+        && (!('medidorActualId' in data) || data.medidorActualId == null || isValidId(data.medidorActualId))
+        && data.estado in ['ACTIVO', 'INACTIVO', 'PRE_CORTE', 'CORTADO']
+        && data.fechaCreacion is string && data.fechaCreacion.size() >= 10 && data.fechaCreacion.size() <= 40
+        && data.actualizadoEn is string && data.actualizadoEn.size() >= 10 && data.actualizadoEn.size() <= 40
+        && (!('preCorteFechaNotificacion' in data) || (data.preCorteFechaNotificacion is string && data.preCorteFechaNotificacion.size() <= 40))
+        && (!('preCorteFechaLimite' in data) || (data.preCorteFechaLimite is string && data.preCorteFechaLimite.size() <= 40))
+        && (!('preCorteObservacion' in data) || (data.preCorteObservacion is string && data.preCorteObservacion.size() <= 300))
+        && (!('preCorteNotificadoPorUid' in data) || isValidId(data.preCorteNotificadoPorUid))
+        && isValidId(data.createdByUid);
+    }
+
+    function isValidSupplyTitular(data) {
+      return data.keys().hasAll(['clientId', 'nombreTitular', 'dniRuc', 'fechaInicio', 'motivoCambio', 'registradoPorUid'])
+        && data.keys().hasOnly(['clientId', 'nombreTitular', 'dniRuc', 'fechaInicio', 'fechaFin', 'motivoCambio', 'comprobanteTransferencia', 'registradoPorUid'])
+        && isValidId(data.clientId)
+        && data.nombreTitular is string && data.nombreTitular.size() >= 2 && data.nombreTitular.size() <= 200
+        && data.dniRuc is string && data.dniRuc.matches('^([0-9]{8}|[0-9]{11})$')
+        && data.fechaInicio is string && data.fechaInicio.size() >= 10 && data.fechaInicio.size() <= 40
+        && (!('fechaFin' in data) || data.fechaFin == null || (data.fechaFin is string && data.fechaFin.size() <= 40))
+        && data.motivoCambio is string && data.motivoCambio.size() >= 3 && data.motivoCambio.size() <= 250
+        && (!('comprobanteTransferencia' in data) || (data.comprobanteTransferencia is string && data.comprobanteTransferencia.size() <= 64))
+        && isValidId(data.registradoPorUid);
+    }
+
+    function isValidMedidor(data) {
+      return data.keys().hasAll(['numero', 'marca', 'fase', 'fechaInstalacion', 'estado', 'lecturaInicial', 'lecturaMaxima', 'createdByUid'])
+        && data.keys().hasOnly(['numero', 'marca', 'fase', 'fechaInstalacion', 'estado', 'lecturaInicial', 'lecturaMaxima', 'codigoSuministroActual', 'historialCambios', 'createdByUid'])
+        && data.numero is string && data.numero.size() >= 3 && data.numero.size() <= 40
+        && data.marca is string && data.marca.size() >= 2 && data.marca.size() <= 60
+        && data.fase in ['MONOFASICO', 'TRIFASICO']
+        && data.fechaInstalacion is string && data.fechaInstalacion.matches('^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$')
+        && data.estado in ['ACTIVO', 'INACTIVO', 'AVERIADO', 'RETIRADO']
+        && isNonNegNumber(data.lecturaInicial)
+        && (data.lecturaMaxima is int || data.lecturaMaxima is float) && data.lecturaMaxima > 0
+        && (!('codigoSuministroActual' in data) || data.codigoSuministroActual == null || (data.codigoSuministroActual is string && data.codigoSuministroActual.matches('^[A-Z0-9-]{3,32}$')))
+        && (!('historialCambios' in data) || (data.historialCambios is list && data.historialCambios.size() <= 50))
+        && isValidId(data.createdByUid);
+    }
+
+    function isValidConsumption(data) {
+      return data.keys().hasAll(['clientId', 'codigoSuministro', 'mes', 'fechaLectura', 'lecturaAnterior', 'lecturaActual', 'kwh', 'montoCalculado', 'saldo', 'estadoPago', 'reciboNo', 'createdByUid'])
+        && data.keys().hasOnly(['clientId', 'codigoSuministro', 'medidorId', 'mes', 'fechaLectura', 'lecturaAnterior', 'lecturaActual', 'reinicioMedidor', 'lecturaMaximaUtilizada', 'kwh', 'montoCalculado', 'saldo', 'estadoPago', 'reciboNo', 'evidenciaUrl', 'evidenciaPath', 'observacion', 'motivoAnulacion', 'esRetroactiva', 'motivoRetroactiva', 'motivoEdicion', 'editedByUid', 'editedAt', 'fechaPago', 'comprobantePago', 'metodoPago', 'montoMora', 'moraPagada', 'exoneradoComite', 'diasExonerados', 'descuentoExoneracion', 'createdByUid'])
+        && isValidId(data.clientId)
+        && data.codigoSuministro is string && data.codigoSuministro.matches('^[A-Z0-9-]{3,32}$')
+        && (!('medidorId' in data) || isValidId(data.medidorId))
+        && data.mes is string && data.mes.matches('^\\d{4}-(0[1-9]|1[0-2])$')
+        && data.fechaLectura is string && data.fechaLectura.size() >= 10 && data.fechaLectura.size() <= 40
+        && isNonNegNumber(data.lecturaAnterior)
+        && isNonNegNumber(data.lecturaActual)
+        && (data.lecturaActual >= data.lecturaAnterior || (('reinicioMedidor' in data) && data.reinicioMedidor == true))
+        && (!('reinicioMedidor' in data) || data.reinicioMedidor is bool)
+        && (!('lecturaMaximaUtilizada' in data) || ((data.lecturaMaximaUtilizada is int || data.lecturaMaximaUtilizada is float) && data.lecturaMaximaUtilizada > 0))
+        && isNonNegNumber(data.kwh)
+        && isNonNegNumber(data.montoCalculado)
+        && isNonNegNumber(data.saldo)
+        && data.saldo <= data.montoCalculado
+        && data.estadoPago in ['PENDIENTE', 'PARCIAL', 'PAGADO', 'ANULADO']
+        && data.reciboNo is string && data.reciboNo.matches('^REC-\\d{4}-(0[1-9]|1[0-2])-\\d{4,}$')
+        && (!('evidenciaUrl' in data) || (data.evidenciaUrl is string && data.evidenciaUrl.size() <= 500))
+        && (!('evidenciaPath' in data) || (data.evidenciaPath is string && data.evidenciaPath.size() <= 300))
+        && (!('observacion' in data) || (data.observacion is string && data.observacion.size() <= 300))
+        && (!('motivoAnulacion' in data) || (data.motivoAnulacion is string && data.motivoAnulacion.size() <= 300))
+        && (!('esRetroactiva' in data) || data.esRetroactiva is bool)
+        && (!('motivoRetroactiva' in data) || (data.motivoRetroactiva is string && data.motivoRetroactiva.size() <= 300))
+        && (!('motivoEdicion' in data) || (data.motivoEdicion is string && data.motivoEdicion.size() <= 300))
+        && (!('editedByUid' in data) || isValidId(data.editedByUid))
+        && (!('editedAt' in data) || (data.editedAt is string && data.editedAt.size() <= 40))
+        && (!('fechaPago' in data) || (data.fechaPago is string && data.fechaPago.size() <= 40))
+        && (!('comprobantePago' in data) || (data.comprobantePago is string && data.comprobantePago.size() <= 64))
+        && (!('metodoPago' in data) || data.metodoPago in ['EFECTIVO', 'TRANSFERENCIA', 'TARJETA'])
+        && (!('montoMora' in data) || isNonNegNumber(data.montoMora))
+        && (!('moraPagada' in data) || isNonNegNumber(data.moraPagada))
+        && (!('exoneradoComite' in data) || data.exoneradoComite is bool)
+        && (!('diasExonerados' in data) || (data.diasExonerados is int && data.diasExonerados >= 0 && data.diasExonerados <= 31))
+        && (!('descuentoExoneracion' in data) || isNonNegNumber(data.descuentoExoneracion))
+        && isValidId(data.createdByUid);
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll(['tipo', 'categoria', 'monto', 'fecha', 'descripcion', 'comprobante', 'metodoPago', 'conciliado', 'estado', 'createdByUid'])
+        && data.keys().hasOnly(['tipo', 'categoria', 'monto', 'montoMora', 'fecha', 'mes', 'descripcion', 'destinatario', 'clientId', 'codigoSuministro', 'consumptionId', 'fineId', 'pagoSueldoId', 'comprobante', 'metodoPago', 'conciliado', 'estado', 'esReversa', 'esAdelanto', 'transaccionOrigenId', 'motivoAnulacion', 'createdByUid'])
+        && data.tipo in ['INGRESO', 'EGRESO']
+        && data.categoria in ['CONSUMO', 'APORTE', 'MULTA', 'RECONEXION', 'TRANSFERENCIA', 'PAGO_EXTRAORDINARIO', 'VENTA_SERVICIO', 'MANTENIMIENTO', 'MATERIALES', 'SUELDOS', 'EQUIPOS', 'ADMINISTRATIVOS', 'OTROS']
+        && isNonNegNumber(data.monto)
+        && (!('montoMora' in data) || isNonNegNumber(data.montoMora))
+        && data.fecha is string && data.fecha.size() >= 10 && data.fecha.size() <= 40
+        && (!('mes' in data) || (data.mes is string && data.mes.matches('^\\d{4}-(0[1-9]|1[0-2])$')))
+        && data.descripcion is string && data.descripcion.size() >= 3 && data.descripcion.size() <= 300
+        && (!('destinatario' in data) || (data.destinatario is string && data.destinatario.size() <= 150))
+        && (!('clientId' in data) || isValidId(data.clientId))
+        && (!('codigoSuministro' in data) || (data.codigoSuministro is string && data.codigoSuministro.matches('^[A-Z0-9-]{3,32}$')))
+        && (!('consumptionId' in data) || isValidId(data.consumptionId))
+        && (!('fineId' in data) || isValidId(data.fineId))
+        && (!('pagoSueldoId' in data) || isValidId(data.pagoSueldoId))
+        && data.comprobante is string && data.comprobante.size() >= 3 && data.comprobante.size() <= 64
+        && data.metodoPago in ['EFECTIVO', 'TRANSFERENCIA', 'TARJETA']
+        && data.conciliado is bool
+        && data.estado in ['VIGENTE', 'ANULADO']
+        && (!('esReversa' in data) || data.esReversa is bool)
+        && (!('esAdelanto' in data) || data.esAdelanto is bool)
+        && (!('transaccionOrigenId' in data) || isValidId(data.transaccionOrigenId))
+        && (!('motivoAnulacion' in data) || (data.motivoAnulacion is string && data.motivoAnulacion.size() <= 300))
+        && isValidId(data.createdByUid);
+    }
+
+    function isValidMeeting(data) {
+      return data.keys().hasAll(['fecha', 'motivo', 'lugar', 'invitados', 'estado', 'asistencia', 'createdByUid'])
+        && data.keys().hasOnly(['fecha', 'horaTermino', 'motivo', 'lugar', 'temas', 'acta', 'invitados', 'estado', 'asistencia', 'createdByUid'])
+        && data.fecha is string && data.fecha.size() >= 10 && data.fecha.size() <= 40
+        && (!('horaTermino' in data) || (data.horaTermino is string && data.horaTermino.size() <= 20))
+        && data.motivo is string && data.motivo.size() >= 3 && data.motivo.size() <= 200
+        && data.lugar is string && data.lugar.size() >= 2 && data.lugar.size() <= 150
+        && (!('temas' in data) || (data.temas is string && data.temas.size() <= 1500))
+        && (!('acta' in data) || (data.acta is string && data.acta.size() <= 10000))
+        && data.invitados in ['SOCIO', 'TODOS']
+        && data.estado in ['PROGRAMADA', 'EN_CURSO', 'FINALIZADA', 'CANCELADA']
+        && data.asistencia is map
+        && isValidId(data.createdByUid);
+    }
+
+    function isValidFine(data) {
+      return data.keys().hasAll(['clientId', 'monto', 'motivo', 'estadoPago', 'estadoApelacion', 'fecha', 'createdByUid'])
+        && data.keys().hasOnly(['clientId', 'clientName', 'codigoSuministro', 'meetingId', 'monto', 'saldo', 'montoMora', 'motivo', 'estadoPago', 'estadoApelacion', 'detalleApelacion', 'motivoCondonacion', 'condonadoPorUid', 'fechaPago', 'comprobantePago', 'fecha', 'createdByUid'])
+        && isValidId(data.clientId)
+        && (!('clientName' in data) || (data.clientName is string && data.clientName.size() <= 200))
+        && (!('codigoSuministro' in data) || (data.codigoSuministro is string && data.codigoSuministro.matches('^[A-Z0-9-]{3,32}$')))
+        && (!('meetingId' in data) || isValidId(data.meetingId))
+        && isNonNegNumber(data.monto)
+        && (!('saldo' in data) || isNonNegNumber(data.saldo))
+        && (!('montoMora' in data) || isNonNegNumber(data.montoMora))
+        && data.motivo is string && data.motivo.size() >= 3 && data.motivo.size() <= 250
+        && data.estadoPago in ['PENDIENTE', 'PARCIAL', 'PAGADO', 'PAGADA', 'EXONERADO', 'CONDONADA', 'APELADA', 'ANULADO']
+        && data.estadoApelacion in ['NINGUNA', 'EN_REVISION', 'ACEPTADA', 'RECHAZADA']
+        && (!('detalleApelacion' in data) || (data.detalleApelacion is string && data.detalleApelacion.size() <= 500))
+        && (!('motivoCondonacion' in data) || (data.motivoCondonacion is string && data.motivoCondonacion.size() <= 500))
+        && (!('condonadoPorUid' in data) || isValidId(data.condonadoPorUid))
+        && (!('fechaPago' in data) || (data.fechaPago is string && data.fechaPago.size() <= 40))
+        && (!('comprobantePago' in data) || (data.comprobantePago is string && data.comprobantePago.size() <= 64))
+        && data.fecha is string && data.fecha.size() >= 10 && data.fecha.size() <= 40
+        && isValidId(data.createdByUid);
+    }
+
+    function isValidTrabajador(data) {
+      return data.keys().hasAll(['nombres', 'apellidos', 'dni', 'cargo', 'sueldoMensual', 'estado', 'fechaRegistro', 'createdByUid'])
+        && data.keys().hasOnly(['nombres', 'apellidos', 'dni', 'cargo', 'sueldoMensual', 'telefono', 'correo', 'direccion', 'estado', 'fechaRegistro', 'createdByUid'])
+        && data.nombres is string && data.nombres.size() >= 2 && data.nombres.size() <= 100
+        && data.apellidos is string && data.apellidos.size() >= 2 && data.apellidos.size() <= 120
+        && data.dni is string && data.dni.matches('^\\d{8}$')
+        && data.cargo is string && data.cargo.size() >= 2 && data.cargo.size() <= 100
+        && isNonNegNumber(data.sueldoMensual)
+        && (!('telefono' in data) || (data.telefono is string && data.telefono.size() <= 20))
+        && (!('correo' in data) || (data.correo is string && data.correo.size() <= 120))
+        && (!('direccion' in data) || (data.direccion is string && data.direccion.size() <= 200))
+        && data.estado in ['ACTIVO', 'INACTIVO']
+        && data.fechaRegistro is string && data.fechaRegistro.size() >= 10 && data.fechaRegistro.size() <= 40
+        && isValidId(data.createdByUid);
+    }
+
+    function isValidPagoSueldo(data) {
+      return data.keys().hasAll(['trabajadorId', 'trabajadorNombreCompleto', 'trabajadorDni', 'trabajadorCargo', 'monto', 'mesPagado', 'fechaPago', 'comprobante', 'estado', 'createdByUid'])
+        && data.keys().hasOnly(['trabajadorId', 'trabajadorNombreCompleto', 'trabajadorDni', 'trabajadorCargo', 'monto', 'mesPagado', 'fechaPago', 'comprobante', 'estado', 'observaciones', 'motivoAnulacion', 'createdByUid'])
+        && isValidId(data.trabajadorId)
+        && data.trabajadorNombreCompleto is string && data.trabajadorNombreCompleto.size() >= 3 && data.trabajadorNombreCompleto.size() <= 200
+        && data.trabajadorDni is string && data.trabajadorDni.matches('^\\d{8}$')
+        && data.trabajadorCargo is string && data.trabajadorCargo.size() >= 2 && data.trabajadorCargo.size() <= 100
+        && isNonNegNumber(data.monto)
+        && data.mesPagado is string && data.mesPagado.matches('^\\d{4}-(0[1-9]|1[0-2])$')
+        && data.fechaPago is string && data.fechaPago.size() >= 10 && data.fechaPago.size() <= 40
+        && data.comprobante is string && data.comprobante.size() >= 3 && data.comprobante.size() <= 64
+        && data.estado in ['VIGENTE', 'ANULADO']
+        && (!('observaciones' in data) || (data.observaciones is string && data.observaciones.size() <= 300))
+        && (!('motivoAnulacion' in data) || (data.motivoAnulacion is string && data.motivoAnulacion.size() <= 300))
+        && isValidId(data.createdByUid);
+    }
+
+    function isValidCierre(data) {
+      return data.keys().hasAll(['mes', 'totalIngresos', 'totalEgresos', 'saldoFinal', 'cerradoPorUid', 'fechaCierre', 'estado'])
+        && data.keys().hasOnly(['mes', 'totalIngresos', 'totalEgresos', 'saldoFinal', 'morosidad', 'cerradoPorUid', 'fechaCierre', 'estado', 'observaciones', 'reabiertoPorUid', 'fechaReapertura', 'motivoReapertura'])
+        && data.mes is string && data.mes.matches('^\\d{4}-(0[1-9]|1[0-2])$')
+        && isNonNegNumber(data.totalIngresos)
+        && isNonNegNumber(data.totalEgresos)
+        && (data.saldoFinal is int || data.saldoFinal is float)
+        && (!('morosidad' in data) || isNonNegNumber(data.morosidad))
+        && isValidId(data.cerradoPorUid)
+        && data.fechaCierre is string && data.fechaCierre.size() >= 10 && data.fechaCierre.size() <= 40
+        && data.estado in ['ABIERTO', 'CERRADO']
+        && (!('observaciones' in data) || (data.observaciones is string && data.observaciones.size() <= 500))
+        && (!('reabiertoPorUid' in data) || isValidId(data.reabiertoPorUid))
+        && (!('fechaReapertura' in data) || (data.fechaReapertura is string && data.fechaReapertura.size() <= 40))
+        && (!('motivoReapertura' in data) || (data.motivoReapertura is string && data.motivoReapertura.size() <= 500));
+    }
+
+    function isValidResumen(data) {
+      return data.keys().hasAll(['periodo', 'totalSocios', 'totalUsuarios', 'totalKwh', 'totalRecaudado', 'totalEgresos', 'generadoPorUid', 'fechaGeneracion'])
+        && data.keys().hasOnly(['periodo', 'totalSocios', 'totalUsuarios', 'totalKwh', 'totalRecaudado', 'totalEgresos', 'facturadoMes', 'morosidadPendiente', 'ingresosPorCategoria', 'egresosPorCategoria', 'generadoPorUid', 'fechaGeneracion'])
+        && data.periodo is string && data.periodo.size() >= 4 && data.periodo.size() <= 20
+        && isNonNegNumber(data.totalSocios)
+        && isNonNegNumber(data.totalUsuarios)
+        && isNonNegNumber(data.totalKwh)
+        && isNonNegNumber(data.totalRecaudado)
+        && isNonNegNumber(data.totalEgresos)
+        && (!('facturadoMes' in data) || isNonNegNumber(data.facturadoMes))
+        && (!('morosidadPendiente' in data) || isNonNegNumber(data.morosidadPendiente))
+        && (!('ingresosPorCategoria' in data) || data.ingresosPorCategoria is map)
+        && (!('egresosPorCategoria' in data) || data.egresosPorCategoria is map)
+        && isValidId(data.generadoPorUid)
+        && data.fechaGeneracion is string && data.fechaGeneracion.size() >= 10 && data.fechaGeneracion.size() <= 40;
+    }
+
+    function isValidObservacion(data) {
+      return data.keys().hasAll(['titulo', 'moduloAfectado', 'detalle', 'severidad', 'estado', 'creadoPorUid', 'creadoPorEmail', 'fechaRegistro'])
+        && data.keys().hasOnly(['titulo', 'moduloAfectado', 'referenciaId', 'detalle', 'severidad', 'estado', 'respuestaAdmin', 'creadoPorUid', 'creadoPorEmail', 'fechaRegistro'])
+        && data.titulo is string && data.titulo.size() >= 4 && data.titulo.size() <= 160
+        && data.moduloAfectado is string && data.moduloAfectado.size() >= 2 && data.moduloAfectado.size() <= 40
+        && (!('referenciaId' in data) || (data.referenciaId is string && data.referenciaId.size() <= 128))
+        && data.detalle is string && data.detalle.size() >= 10 && data.detalle.size() <= 2000
+        && data.severidad in ['BAJA', 'MEDIA', 'ALTA', 'CRITICA']
+        && data.estado in ['ABIERTA', 'EN_SEGUIMIENTO', 'SUBSANADA']
+        && (!('respuestaAdmin' in data) || (data.respuestaAdmin is string && data.respuestaAdmin.size() <= 1000))
+        && isValidId(data.creadoPorUid)
+        && data.creadoPorEmail is string && data.creadoPorEmail.size() <= 120
+        && data.fechaRegistro is string && data.fechaRegistro.size() >= 10 && data.fechaRegistro.size() <= 40;
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll(['costoSocio', 'costoUsuario', 'costoTrifasico', 'multaReunion', 'costoReconexion', 'consumoMinimo', 'ventaNuevoServicio', 'diasGracia', 'mesesParaCorte', 'porcentajeMora'])
+        && data.keys().hasOnly(['costoSocio', 'costoUsuario', 'costoTrifasico', 'multaReunion', 'costoReconexion', 'consumoMinimo', 'ventaNuevoServicio', 'diasGracia', 'mesesParaCorte', 'porcentajeMora'])
+        && isNonNegNumber(data.costoSocio)
+        && isNonNegNumber(data.costoUsuario)
+        && isNonNegNumber(data.costoTrifasico)
+        && isNonNegNumber(data.multaReunion)
+        && isNonNegNumber(data.costoReconexion)
+        && isNonNegNumber(data.consumoMinimo)
+        && isNonNegNumber(data.ventaNuevoServicio)
+        && (data.diasGracia is int) && data.diasGracia >= 0 && data.diasGracia <= 90
+        && (data.mesesParaCorte is int) && data.mesesParaCorte >= 1 && data.mesesParaCorte <= 24
+        && isNonNegNumber(data.porcentajeMora) && data.porcentajeMora <= 100;
+    }
+
+    function isValidCommittee(data) {
+      return data.keys().hasAll(['nombrePeriodo', 'fechaInicio', 'fechaFin', 'presidente', 'secretario', 'tesorero', 'fiscalizador', 'activo', 'createdByUid', 'createdAt'])
+        && data.keys().hasOnly(['nombrePeriodo', 'fechaInicio', 'fechaFin', 'presidente', 'secretario', 'tesorero', 'fiscalizador', 'vocal', 'activo', 'createdByUid', 'createdAt'])
+        && data.nombrePeriodo is string && data.nombrePeriodo.size() >= 3 && data.nombrePeriodo.size() <= 120
+        && data.fechaInicio is string && data.fechaInicio.matches('^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$')
+        && data.fechaFin is string && data.fechaFin.matches('^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$')
+        && data.presidente is map && data.secretario is map && data.tesorero is map && data.fiscalizador is map
+        && data.activo is bool
+        && isValidId(data.createdByUid)
+        && data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 40;
+    }
+
+    function isValidAdminProfile(data, uidParam) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'nombres', 'apellidos', 'mustChangePassword', 'estado'])
+        && data.keys().hasOnly(['uid', 'email', 'role', 'nombres', 'apellidos', 'mustChangePassword', 'estado', 'twoFactorRequired', 'twoFactorEnabled', 'twoFactorUpdatedAt', 'actualizadoEn'])
+        && data.uid == uidParam
+        && data.email is string && data.email.size() <= 120
+        && data.role in ['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR', 'SECRETARIO', 'VOCAL']
+        && data.nombres is string && data.nombres.size() >= 1 && data.nombres.size() <= 100
+        && data.apellidos is string && data.apellidos.size() >= 1 && data.apellidos.size() <= 120
+        && data.mustChangePassword is bool
+        && data.estado in ['ACTIVO', 'INACTIVO']
+        && (!('twoFactorRequired' in data) || data.twoFactorRequired is bool)
+        && (!('twoFactorEnabled' in data) || data.twoFactorEnabled is bool)
+        && (!('twoFactorUpdatedAt' in data) || (data.twoFactorUpdatedAt is string && data.twoFactorUpdatedAt.size() <= 40))
+        && (!('actualizadoEn' in data) || (data.actualizadoEn is string && data.actualizadoEn.size() <= 40));
+    }
+
+    function isValidMfaPrivate(data) {
+      return data.keys().hasAll(['secret', 'enabled', 'enrolledAt'])
+        && data.keys().hasOnly(['secret', 'enabled', 'enrolledAt', 'backupHashes'])
+        && data.secret is string && data.secret.matches('^[A-Z2-7]{16,64}$')
+        && data.enabled is bool
+        && data.enrolledAt is string && data.enrolledAt.size() >= 10 && data.enrolledAt.size() <= 40
+        && (!('backupHashes' in data) || (data.backupHashes is list && data.backupHashes.size() <= 10));
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['uid', 'rol', 'accion', 'modulo', 'documentoAfectado', 'valoresAntes', 'valoresDespues', 'fechaLima', 'previousHash', 'hash', 'timestamp'])
+        && data.keys().hasOnly(['uid', 'rol', 'usuarioEmail', 'accion', 'modulo', 'documentoAfectado', 'valoresAntes', 'valoresDespues', 'fechaLima', 'previousHash', 'hash', 'timestamp'])
+        && data.uid == request.auth.uid
+        && data.rol == role()
+        && (!('usuarioEmail' in data) || (data.usuarioEmail is string && data.usuarioEmail.size() <= 120))
+        && data.accion in ['CREAR', 'ACTUALIZAR', 'ANULAR', 'REPORTE', 'LOGIN', 'LOGOUT', 'VER_DATO_SENSIBLE']
+        && data.modulo in ['AUTH', 'USUARIOS', 'CLIENTES', 'SUMINISTROS', 'MEDIDORES', 'TRABAJADORES', 'CONSUMOS', 'FINANZAS', 'REUNIONES', 'MULTAS', 'REPORTES', 'OBSERVACIONES', 'CONFIGURACION', 'AUDITORIA', 'SISTEMA']
+        && data.documentoAfectado is string && data.documentoAfectado.size() >= 1 && data.documentoAfectado.size() <= 200
+        && (data.valoresAntes == null || data.valoresAntes is map)
+        && (data.valoresDespues == null || data.valoresDespues is map)
+        && data.fechaLima is string && data.fechaLima.size() >= 10 && data.fechaLima.size() <= 40
+        && data.previousHash is string && data.previousHash.matches('^[a-f0-9]{64}$')
+        && data.hash is string && data.hash.matches('^[a-f0-9]{64}$')
+        && data.timestamp == request.time;
+    }
+
+    function isValidCounter(data, counterId) {
+      return counterId.matches('^(REC|S|VS|TR)-[0-9]{4}$')
+        && data.keys().hasAll(['tipo', 'anio', 'currentCount', 'actualizadoEn'])
+        && data.keys().hasOnly(['tipo', 'anio', 'currentCount', 'actualizadoEn'])
+        && data.tipo in ['REC', 'S', 'VS', 'TR']
+        && (data.anio is int) && data.anio >= 2020 && data.anio <= 2100
+        && (data.currentCount is int) && data.currentCount >= 0
+        && data.actualizadoEn is string && data.actualizadoEn.size() >= 10 && data.actualizadoEn.size() <= 40;
+    }
+
+    // -----------------------------------------------------------------------
+    // Reglas por Colección
+    // -----------------------------------------------------------------------
+
+    // clients: leer ADMIN/TESORERO/FISCALIZADOR/OPERATOR/SECRETARIO; escribir ADMIN/TESORERO
+    match /clients/{clientId} {
+      allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR', 'SECRETARIO']);
+      allow get: if isValidId(clientId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR', 'SECRETARIO']);
+      allow create: if isValidId(clientId) && hasRole(['ADMIN', 'TESORERO']) && isValidClient(incoming()) && incoming().createdByUid == request.auth.uid;
+      allow update: if isValidId(clientId) && hasRole(['ADMIN', 'TESORERO']) && isValidClient(incoming()) && incoming().createdByUid == existing().createdByUid;
+      allow delete: if false;
+    }
+
+    // suppliesInfo y subcolección titulares: leer ADMIN/TESORERO/FISCALIZADOR/OPERATOR/SECRETARIO; escribir ADMIN/TESORERO
+    match /suppliesInfo/{codigoSuministro} {
+      allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR', 'SECRETARIO']);
+      allow get: if codigoSuministro.matches('^[A-Z0-9-]{3,32}$') && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR', 'SECRETARIO']);
+      allow create: if hasRole(['ADMIN', 'TESORERO']) && isValidSupply(incoming(), codigoSuministro) && incoming().createdByUid == request.auth.uid;
+      allow update: if hasRole(['ADMIN', 'TESORERO'])
+        && isValidSupply(incoming(), codigoSuministro)
+        && incoming().createdByUid == existing().createdByUid
+        && (incoming().estado != 'CORTADO' || existing().estado in ['PRE_CORTE', 'CORTADO']);
+      allow delete: if false;
+
+      match /titulares/{titularId} {
+        allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR', 'SECRETARIO']);
+        allow get: if isValidId(titularId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR', 'SECRETARIO']);
+        allow create: if isValidId(titularId) && hasRole(['ADMIN', 'TESORERO']) && isValidSupplyTitular(incoming()) && incoming().registradoPorUid == request.auth.uid;
+        allow update: if isValidId(titularId) && hasRole(['ADMIN', 'TESORERO']) && isValidSupplyTitular(incoming()) && incoming().registradoPorUid == existing().registradoPorUid;
+        allow delete: if false;
+      }
+    }
+
+    // medidores: leer ADMIN/TESORERO/FISCALIZADOR/OPERATOR/SECRETARIO; escribir ADMIN/TESORERO
+    match /medidores/{medidorId} {
+      allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR', 'SECRETARIO']);
+      allow get: if isValidId(medidorId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR', 'SECRETARIO']);
+      allow create: if isValidId(medidorId) && hasRole(['ADMIN', 'TESORERO']) && isValidMedidor(incoming()) && incoming().createdByUid == request.auth.uid;
+      allow update: if isValidId(medidorId) && hasRole(['ADMIN', 'TESORERO']) && isValidMedidor(incoming()) && incoming().createdByUid == existing().createdByUid;
+      allow delete: if false;
+    }
+
+    // consumptions: crear ADMIN y OPERATOR; actualizar pago/anulación ADMIN/TESORERO; editar lectura PENDIENTE ADMIN/OPERATOR; nunca borrar
+    match /consumptions/{consumptionId} {
+      allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR']);
+      allow get: if isValidId(consumptionId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR']);
+      allow create: if isValidId(consumptionId) && hasRole(['ADMIN', 'OPERATOR']) && isValidConsumption(incoming()) && incoming().createdByUid == request.auth.uid;
+      allow update: if isValidId(consumptionId) && isValidConsumption(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && (
+          (hasRole(['ADMIN', 'TESORERO']) && incoming().diff(existing()).affectedKeys().hasOnly(['estadoPago', 'saldo', 'motivoAnulacion', 'observacion', 'fechaPago', 'comprobantePago', 'metodoPago', 'montoMora', 'moraPagada']))
+          || (hasRole(['ADMIN', 'OPERATOR']) && existing().estadoPago == 'PENDIENTE' && incoming().diff(existing()).affectedKeys().hasOnly(['lecturaAnterior', 'lecturaActual', 'reinicioMedidor', 'lecturaMaximaUtilizada', 'kwh', 'montoCalculado', 'saldo', 'evidenciaUrl', 'evidenciaPath', 'observacion', 'motivoEdicion', 'editedByUid', 'editedAt', 'fechaLectura', 'exoneradoComite', 'diasExonerados', 'descuentoExoneracion']))
+        );
+      allow delete: if false;
+    }
+
+    // transactions, pagosSueldos, cierres, resumenes: leer ADMIN/TESORERO/FISCALIZADOR; escribir ADMIN/TESORERO (bloqueado si mes CERRADO)
+    match /transactions/{transactionId} {
+      allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR']);
+      allow get: if isValidId(transactionId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR']);
+      allow create: if isValidId(transactionId)
+        && hasRole(['ADMIN', 'TESORERO'])
+        && isValidTransaction(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && !isMonthClosed(txMonth(incoming()));
+      allow update: if isValidId(transactionId)
+        && hasRole(['ADMIN', 'TESORERO'])
+        && isValidTransaction(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().diff(existing()).affectedKeys().hasOnly(['conciliado', 'estado', 'motivoAnulacion'])
+        && !isMonthClosed(txMonth(existing()));
+      allow delete: if false;
+    }
+
+    match /pagosSueldos/{pagoSueldoId} {
+      allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR']);
+      allow get: if isValidId(pagoSueldoId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR']);
+      allow create: if isValidId(pagoSueldoId)
+        && hasRole(['ADMIN', 'TESORERO'])
+        && isValidPagoSueldo(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && !isMonthClosed(fechaMonth(incoming().fechaPago));
+      allow update: if isValidId(pagoSueldoId)
+        && hasRole(['ADMIN', 'TESORERO'])
+        && isValidPagoSueldo(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'observaciones', 'motivoAnulacion'])
+        && !isMonthClosed(fechaMonth(existing().fechaPago));
+      allow delete: if false;
+    }
+
+    match /cierres/{cierreId} {
+      allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR']);
+      allow get: if isValidId(cierreId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR']);
+      allow create: if cierreId.matches('^\\d{4}-(0[1-9]|1[0-2])$')
+        && hasRole(['ADMIN', 'TESORERO'])
+        && isValidCierre(incoming())
+        && incoming().mes == cierreId
+        && incoming().cerradoPorUid == request.auth.uid;
+      allow update: if cierreId.matches('^\\d{4}-(0[1-9]|1[0-2])$')
+        && hasRole(['ADMIN', 'TESORERO'])
+        && isValidCierre(incoming())
+        && incoming().mes == cierreId
+        && (
+          existing().estado == 'ABIERTO'
+          || (isAdmin() && incoming().estado == 'ABIERTO' && ('motivoReapertura' in incoming()) && incoming().motivoReapertura is string && incoming().motivoReapertura.size() >= 5)
+        );
+      allow delete: if false;
+    }
+
+    match /resumenes/{resumenId} {
+      allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'VOCAL']);
+      allow get: if isValidId(resumenId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'VOCAL']);
+      allow create: if isValidId(resumenId) && hasRole(['ADMIN', 'TESORERO']) && isValidResumen(incoming()) && incoming().generadoPorUid == request.auth.uid;
+      allow update: if isValidId(resumenId) && hasRole(['ADMIN', 'TESORERO']) && isValidResumen(incoming());
+      allow delete: if false;
+    }
+
+    // trabajadores: leer ADMIN/TESORERO/FISCALIZADOR; escribir solo ADMIN/TESORERO
+    match /trabajadores/{trabajadorId} {
+      allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR']);
+      allow get: if isValidId(trabajadorId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR']);
+      allow create: if isValidId(trabajadorId) && hasRole(['ADMIN', 'TESORERO']) && isValidTrabajador(incoming()) && incoming().createdByUid == request.auth.uid;
+      allow update: if isValidId(trabajadorId) && hasRole(['ADMIN', 'TESORERO']) && isValidTrabajador(incoming()) && incoming().createdByUid == existing().createdByUid;
+      allow delete: if false;
+    }
+
+    // meetings: escribe SECRETARIO (y ADMIN); lee ADMIN/TESORERO/FISCALIZADOR/SECRETARIO
+    match /meetings/{meetingId} {
+      allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'SECRETARIO']);
+      allow get: if isValidId(meetingId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'SECRETARIO']);
+      allow create: if isValidId(meetingId) && hasRole(['ADMIN', 'SECRETARIO']) && isValidMeeting(incoming()) && incoming().createdByUid == request.auth.uid;
+      allow update: if isValidId(meetingId) && hasRole(['ADMIN', 'SECRETARIO']) && isValidMeeting(incoming()) && incoming().createdByUid == existing().createdByUid;
+      allow delete: if false;
+    }
+
+    // fines: TESORERO cobra, SECRETARIO apela, ADMIN condona y aprueba todo
+    match /fines/{fineId} {
+      allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'SECRETARIO']);
+      allow get: if isValidId(fineId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'SECRETARIO']);
+      allow create: if isValidId(fineId) && hasRole(['ADMIN', 'SECRETARIO']) && isValidFine(incoming()) && incoming().createdByUid == request.auth.uid;
+      allow update: if isValidId(fineId) && isValidFine(incoming()) && incoming().createdByUid == existing().createdByUid && (
+        isAdmin()
+        || (hasRole(['TESORERO']) && incoming().diff(existing()).affectedKeys().hasOnly(['estadoPago', 'saldo', 'montoMora', 'fechaPago', 'comprobantePago']) && incoming().estadoPago in ['PENDIENTE', 'PARCIAL', 'PAGADA', 'PAGADO'])
+        || (hasRole(['SECRETARIO']) && incoming().diff(existing()).affectedKeys().hasOnly(['estadoApelacion', 'detalleApelacion', 'estadoPago']) && incoming().estadoPago in ['PENDIENTE', 'APELADA'])
+      );
+      allow delete: if false;
+    }
+
+    // observaciones: FISCALIZADOR registra observaciones; ADMIN y TESORERO leen y responden
+    match /observaciones/{observacionId} {
+      allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR']);
+      allow get: if isValidId(observacionId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR']);
+      allow create: if isValidId(observacionId) && hasRole(['ADMIN', 'FISCALIZADOR']) && isValidObservacion(incoming()) && incoming().creadoPorUid == request.auth.uid;
+      allow update: if isValidId(observacionId) && isValidObservacion(incoming()) && incoming().creadoPorUid == existing().creadoPorUid && (
+        isAdmin()
+        || (hasRole(['FISCALIZADOR']) && existing().creadoPorUid == request.auth.uid)
+        || (hasRole(['TESORERO']) && incoming().diff(existing()).affectedKeys().hasOnly(['respuestaAdmin', 'estado']))
+      );
+      allow delete: if false;
+    }
+
+    // auditLogs: leer ADMIN/FISCALIZADOR; create autenticados; update/delete SIEMPRE denegados
+    match /auditLogs/{logId} {
+      allow list: if hasRole(['ADMIN', 'FISCALIZADOR']);
+      allow get: if isValidId(logId) && hasRole(['ADMIN', 'FISCALIZADOR']);
+      allow create: if isValidId(logId) && isSignedIn() && role() != '' && isValidAuditLog(incoming());
+      allow update, delete: if false;
+    }
+
+    // settings y comites: leer autenticados; escribir ADMIN
+    match /settings/{settingId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if settingId == 'global' && isAdmin() && isValidSettings(incoming());
+      allow delete: if false;
+    }
+
+    match /comites/{comiteId} {
+      allow list: if isSignedIn();
+      allow get: if isValidId(comiteId) && isSignedIn();
+      allow create: if isValidId(comiteId) && isAdmin() && isValidCommittee(incoming()) && incoming().createdByUid == request.auth.uid;
+      allow update: if isValidId(comiteId) && isAdmin() && isValidCommittee(incoming()) && incoming().createdByUid == existing().createdByUid;
+      allow delete: if false;
+    }
+
+    // admins/{uid}: espejo de rol y flag mustChangePassword (sin contraseñas) + subdoc privado 2FA
+    match /admins/{uidParam} {
+      allow get: if isValidId(uidParam) && (isAdmin() || (isSignedIn() && request.auth.uid == uidParam));
+      allow list: if isAdmin();
+      allow create: if isValidId(uidParam) && isAdmin() && isValidAdminProfile(incoming(), uidParam);
+      allow update: if isValidId(uidParam) && isValidAdminProfile(incoming(), uidParam) && (
+        isAdmin()
+        || (isSignedIn() && request.auth.uid == uidParam
+            && incoming().diff(existing()).affectedKeys().hasOnly(['mustChangePassword', 'actualizadoEn'])
+            && incoming().mustChangePassword == false)
+        || (isSignedIn() && request.auth.uid == uidParam
+            && hasRole(['ADMIN', 'TESORERO'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['twoFactorEnabled', 'twoFactorUpdatedAt', 'actualizadoEn']))
+      );
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow get, create, update: if isValidId(uidParam)
+          && docId == 'mfa'
+          && isSignedIn()
+          && request.auth.uid == uidParam
+          && hasRole(['ADMIN', 'TESORERO'])
+          && isValidMfaPrivate(incoming());
+        allow delete: if isValidId(uidParam)
+          && docId == 'mfa'
+          && isSignedIn()
+          && request.auth.uid == uidParam;
+      }
+    }
+
+    // counters: lectura por roles operativos; creación/incremento monotónico en transacción + inicialización por ADMIN
+    match /counters/{counterId} {
+      allow get: if hasRole(['ADMIN', 'TESORERO', 'OPERATOR', 'SECRETARIO']);
+      allow list: if hasRole(['ADMIN', 'TESORERO']);
+      allow create: if isValidCounter(incoming(), counterId) && (
+        (hasRole(['ADMIN', 'TESORERO', 'OPERATOR', 'SECRETARIO']) && incoming().currentCount == 1)
+        || isAdmin()
+      );
+      allow update: if isValidCounter(incoming(), counterId)
+        && incoming().tipo == existing().tipo
+        && incoming().anio == existing().anio
+        && (
+          (hasRole(['ADMIN', 'TESORERO', 'OPERATOR', 'SECRETARIO']) && incoming().currentCount == existing().currentCount + 1)
+          || (isAdmin() && incoming().currentCount >= existing().currentCount)
+        );
+      allow delete: if false;
     }
   }
 }

@@ -1,0 +1,34 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function role() {
+      return isSignedIn() && ('role' in request.auth.token) ? request.auth.token.role : '';
+    }
+
+    function hasRole(allowed) {
+      return isSignedIn() && role() in allowed;
+    }
+
+    function isValidEvidenceFile() {
+      return request.resource != null
+        && request.resource.size <= 1048576
+        && request.resource.contentType.matches('^(image/(jpeg|png|webp)|application/pdf)$');
+    }
+
+    // Evidencias de lectura y documentos operativos
+    match /evidencias/{allPaths=**} {
+      allow read: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR']);
+      allow create, update: if hasRole(['ADMIN', 'OPERATOR']) && isValidEvidenceFile();
+      allow delete: if false;
+    }
+
+    // Denegar cualquier otra ruta por defecto
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

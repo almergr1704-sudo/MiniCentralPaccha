@@ -1,579 +1,621 @@
-import React, { useState, useMemo } from 'react';
-import { Download, FileText, TrendingUp, Users, Calendar, Filter, Search, X } from 'lucide-react';
-import { useAppContext } from '../store/AppContext';
-import { Card, CardContent, CardHeader, CardTitle, Button, Badge, Pagination } from '../components/ui';
-import { formatCurrency, render3DPieChartToDataURL, normalizeSearchText } from '../lib/utils';
-import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip, Legend } from 'recharts';
-import { jsPDF } from 'jspdf';
+import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import {
+  AlertTriangle,
+  Download,
+  FileText,
+  PieChart as PieChartIcon,
+  TrendingUp,
+} from 'lucide-react';
 import { toast } from 'react-hot-toast';
-import autoTable from 'jspdf-autotable';
-import * as XLSX from 'xlsx';
-import { format } from 'date-fns';
+import { useAuth } from '../contexts/AuthContext';
+import { db } from '../lib/firebase';
+import { exportRowsToExcel, exportTableToPdf } from '../lib/exportUtils';
+import { formatLimaMonthLabel, getLimaDateString, getLimaMonthString } from '../lib/timezone';
+import { formatCurrency } from '../lib/utils';
+import { appendAuditLog } from '../services/auditService';
+import { ConsumptionRecord } from '../services/consumptionsService';
+import {
+  FineRecord,
+  ResumenRecord,
+  subscribeResumenes,
+  subscribeTransactions,
+  TransactionRecord,
+} from '../services/finanzasService';
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+} from '../components/ui';
+import type { CategorySlice, MonthlySummaryRow } from '../components/charts/ReportesCharts';
 
-const COLORS = ['#0088FE', '#00C49F', '#FFBB28', '#FF8042', '#8884d8'];
+const LazyCategoryPieChart = React.lazy(() =>
+  import('../components/charts/ReportesCharts').then((m) => ({
+    default: m.CategoryPieChart,
+  }))
+);
+const LazyConsolidatedComparisonChart = React.lazy(() =>
+  import('../components/charts/ReportesCharts').then((m) => ({
+    default: m.ConsolidatedComparisonChart,
+  }))
+);
+
+function getOffsetMonth(ym: string, deltaMonths: number): string {
+  const [y, m] = ym.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1 + deltaMonths, 1));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`;
+}
 
 export default function Reportes() {
-  const { clients, transactions, consumptions, fines, suppliesInfo } = useAppContext();
+  const { user, userRole } = useAuth();
+  const isVocal = userRole === 'VOCAL';
+  const currentMonth = getLimaMonthString();
 
-  const [startDate, setStartDate] = useState('');
-  const [endDate, setEndDate] = useState('');
-  const filteredTransactions = useMemo(() => {
-    return transactions.filter(t => {
-      if (!t.fecha) return true;
-      const tDate = t.fecha.split('T')[0];
-      if (startDate && tDate < startDate) return false;
-      if (endDate && tDate > endDate) return false;
-      return true;
-    });
-  }, [transactions, startDate, endDate]);
+  const [startMonth, setStartMonth] = useState<string>(getOffsetMonth(currentMonth, -5));
+  const [endMonth, setEndMonth] = useState<string>(currentMonth);
+  const [resumenes, setResumenes] = useState<ResumenRecord[]>([]);
+  const [transactions, setTransactions] = useState<TransactionRecord[]>([]);
+  const [pendingConsumptions, setPendingConsumptions] = useState<ConsumptionRecord[]>([]);
+  const [allConsumptions, setAllConsumptions] = useState<ConsumptionRecord[]>([]);
+  const [pendingFines, setPendingFines] = useState<FineRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-  const pendingDebts = consumptions.filter(c => c.estadoPago === 'PENDIENTE');
-  const pendingFines = (fines || []).filter(f => f.estadoPago === 'PENDIENTE');
-
-  const totalRecibosVencidos = pendingDebts.length + pendingFines.length;
-  const montoTotalDeuda = pendingDebts.reduce((sum, d) => sum + d.montoCalculado, 0) + pendingFines.reduce((sum, f) => sum + f.monto, 0);
-  const totalDeudasRegistradas = consumptions.length + (fines ? fines.length : 0);
-  const indiceMorosidad = totalDeudasRegistradas > 0 ? ((totalRecibosVencidos / totalDeudasRegistradas) * 100).toFixed(1) : 0;
-
-  const handleExportPDF = (type: 'INGRESO' | 'EGRESO' | 'CONSOLIDADO') => {
-    const toastId = toast.loading('Generando PDF...');
-    try {
-      const doc = new jsPDF();
-    
-    if (type === 'CONSOLIDADO') {
-      doc.text(`Reporte Consolidado por Categoría`, 14, 20);
-    } else {
-      doc.text(`Reporte Consolidado de ${type === 'INGRESO' ? 'Ingresos' : 'Egresos'} por Categoría`, 14, 20);
-    }
-    
-    if (startDate || endDate) {
-      doc.setFontSize(10);
-      doc.text(`Periodo: ${startDate || 'Inicio'} a ${endDate || 'Hoy'}`, 14, 26);
-    }
-    
-    let tableData: any[][] = [];
-    let headParams: string[][] = [];
-
-    if (type === 'CONSOLIDADO') {
-      const consolidatedMap: Record<string, { categoria: string, ingreso: number, egreso: number }> = {};
-      filteredTransactions.forEach(t => {
-        const key = t.categoria;
-        if (!consolidatedMap[key]) {
-          consolidatedMap[key] = { categoria: t.categoria, ingreso: 0, egreso: 0 };
-        }
-        if (t.tipo === 'INGRESO') consolidatedMap[key].ingreso += t.monto;
-        else consolidatedMap[key].egreso += t.monto;
-      });
-
-      const totalIngresos = Object.values(consolidatedMap).reduce((a, b) => a + b.ingreso, 0);
-      const totalEgresos = Object.values(consolidatedMap).reduce((a, b) => a + b.egreso, 0);
-
-      tableData = Object.values(consolidatedMap).map(item => [
-        item.categoria,
-        formatCurrency(item.ingreso),
-        formatCurrency(item.egreso)
-      ]);
-      tableData.push(['TOTAL GENERAL', formatCurrency(totalIngresos), formatCurrency(totalEgresos)]);
-      headParams = [['Categoría', 'Total Ingresos', 'Total Egresos']];
-    } else {
-      const consolidatedMap: Record<string, { categoria: string, total: number }> = {};
-      const filteredByType = filteredTransactions.filter(t => t.tipo === type);
-      filteredByType.forEach(t => {
-        const key = t.categoria;
-        if (!consolidatedMap[key]) {
-          consolidatedMap[key] = { categoria: t.categoria.replace('_', ' '), total: 0 };
-        }
-        consolidatedMap[key].total += t.monto;
-      });
-
-      tableData = Object.values(consolidatedMap).map(item => [
-        item.categoria,
-        formatCurrency(item.total)
-      ]);
-
-      const totalMonto = Object.values(consolidatedMap).reduce((acc, item) => acc + item.total, 0);
-      tableData.push(['TOTAL GENERAL', formatCurrency(totalMonto)]);
-      headParams = [['Categoría', type === 'INGRESO' ? 'Total Ingresos' : 'Total Egresos']];
-    }
-    
-    if (tableData.length === 0 || (tableData.length === 1 && tableData[0][0] === 'TOTAL GENERAL')) {
-       toast.error('No existen datos disponibles para generar el PDF.');
-       return;
-    }
-
-    autoTable(doc, {
-      startY: 35,
-      head: headParams,
-      body: tableData,
-      didParseCell: function(data: any) {
-        if (data.row.index === tableData.length - 1) {
-          data.cell.styles.fontStyle = 'bold';
-          data.cell.styles.fillColor = [240, 240, 240];
-        }
+  useEffect(() => {
+    const uRes = subscribeResumenes(
+      (list) => {
+        setResumenes(list);
+        setLoading(false);
+      },
+      (err) => {
+        setError(err.message);
+        setLoading(false);
       }
-    });
+    );
 
-    const afterTableY = (doc as any).lastAutoTable?.finalY + 10 || 50;
-
-    if (type === 'CONSOLIDADO') {
-      const totalIngresos = filteredTransactions.filter(t => t.tipo === 'INGRESO').reduce((acc, t) => acc + t.monto, 0);
-      const totalEgresos = filteredTransactions.filter(t => t.tipo === 'EGRESO').reduce((acc, t) => acc + t.monto, 0);
-      doc.setFontSize(12);
-      doc.text(`Balance Final: ${formatCurrency(totalIngresos - totalEgresos)}`, 14, afterTableY);
-
-      const finalY = afterTableY + 16;
-      doc.setFontSize(14);
-      doc.text('Resumen de Morosidad', 14, finalY);
-      
-      autoTable(doc, {
-        startY: finalY + 6,
-        head: [['Recibos Vencidos', 'Monto Total en Deuda', 'Índice de Morosidad']],
-        body: [[
-          totalRecibosVencidos.toString(),
-          formatCurrency(montoTotalDeuda),
-          indiceMorosidad + '%'
-        ]],
-      });
-    } else {
-      const totalLabel = type === 'INGRESO' ? 'Ingresos' : 'Egresos';
-      const totalValue = filteredTransactions.filter(t => t.tipo === type).reduce((acc, t) => acc + t.monto, 0);
-      doc.setFontSize(12);
-      doc.text(`Total ${totalLabel}: ${formatCurrency(totalValue)}`, 14, afterTableY);
+    if (isVocal) {
+      // VOCAL has read-only access to /resumenes per firestore.rules (no raw PII/ledgers)
+      return () => uRes();
     }
 
-    // Add 3D Pie Chart
-    let chartData: { name: string, value: number, color: string }[] = [];
-    if (type === 'CONSOLIDADO') {
-      const totalIngresos = filteredTransactions.filter(t => t.tipo === 'INGRESO').reduce((acc, t) => acc + t.monto, 0);
-      const totalEgresos = filteredTransactions.filter(t => t.tipo === 'EGRESO').reduce((acc, t) => acc + t.monto, 0);
-      if (totalIngresos > 0 || totalEgresos > 0) {
-        chartData = [
-          { name: 'Ingresos', value: totalIngresos, color: '#10B981' },
-          { name: 'Egresos', value: totalEgresos, color: '#EF4444' }
-        ];
+    const uTx = subscribeTransactions(setTransactions, () => {});
+    const uCons = onSnapshot(
+      collection(db, 'consumptions'),
+      (snap) => {
+        const docs = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<ConsumptionRecord, 'id'>),
+        }));
+        setAllConsumptions(docs);
+        setPendingConsumptions(
+          docs.filter((c) => c.estadoPago === 'PENDIENTE' || c.estadoPago === 'PARCIAL')
+        );
+      },
+      () => {}
+    );
+    const uFines = onSnapshot(
+      query(collection(db, 'fines'), where('estadoPago', 'in', ['PENDIENTE', 'PARCIAL', 'APELADA'])),
+      (snap) => {
+        setPendingFines(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<FineRecord, 'id'>),
+          }))
+        );
+      },
+      () => {}
+    );
+
+    return () => {
+      uRes();
+      uTx();
+      uCons();
+      uFines();
+    };
+  }, [isVocal]);
+
+  const filteredResumenes = useMemo(() => {
+    return resumenes
+      .filter((r) => /^\d{4}-\d{2}$/.test(r.periodo) && r.periodo >= startMonth && r.periodo <= endMonth)
+      .sort((a, b) => a.periodo.localeCompare(b.periodo));
+  }, [resumenes, startMonth, endMonth]);
+
+  const consolidatedRows: MonthlySummaryRow[] = useMemo(
+    () =>
+      filteredResumenes.map((r) => ({
+        periodo: r.periodo,
+        label: `${formatLimaMonthLabel(r.periodo).slice(0, 3)} ${r.periodo.slice(2, 4)}`,
+        ingresos: Number(r.totalRecaudado ?? 0),
+        egresos: Number(r.totalEgresos ?? 0),
+        kwh: Number(r.totalKwh ?? 0),
+      })),
+    [filteredResumenes]
+  );
+
+  // Category breakdown: uses live transactions when available, or /resumenes category maps for VOCAL
+  const { incomeCategories, expenseCategories } = useMemo(() => {
+    const incMap = new Map<string, number>();
+    const expMap = new Map<string, number>();
+
+    if (!isVocal && transactions.length > 0) {
+      for (const tx of transactions) {
+        if (tx.estado !== 'VIGENTE' || tx.esReversa) continue;
+        const ym = tx.mes || tx.fecha.slice(0, 7);
+        if (ym < startMonth || ym > endMonth) continue;
+        const target = tx.tipo === 'INGRESO' ? incMap : expMap;
+        target.set(tx.categoria, Number(((target.get(tx.categoria) ?? 0) + Number(tx.monto || 0)).toFixed(2)));
       }
     } else {
-      const filteredByType = filteredTransactions.filter(t => t.tipo === type);
-      const catMap: Record<string, number> = {};
-      filteredByType.forEach(t => {
-        catMap[t.categoria.replace('_', ' ')] = (catMap[t.categoria.replace('_', ' ')] || 0) + t.monto;
-      });
-      chartData = Object.entries(catMap).map(([name, value], i) => ({
-        name,
-        value,
-        color: COLORS[i % COLORS.length]
-      }));
+      for (const r of filteredResumenes) {
+        if (r.ingresosPorCategoria) {
+          for (const [cat, val] of Object.entries(r.ingresosPorCategoria)) {
+            incMap.set(cat, Number(((incMap.get(cat) ?? 0) + Number(val || 0)).toFixed(2)));
+          }
+        } else if (r.totalRecaudado > 0) {
+          incMap.set(
+            'RECAUDACION_CONSOLIDADA',
+            Number(((incMap.get('RECAUDACION_CONSOLIDADA') ?? 0) + r.totalRecaudado).toFixed(2))
+          );
+        }
+
+        if (r.egresosPorCategoria) {
+          for (const [cat, val] of Object.entries(r.egresosPorCategoria)) {
+            expMap.set(cat, Number(((expMap.get(cat) ?? 0) + Number(val || 0)).toFixed(2)));
+          }
+        } else if (r.totalEgresos > 0) {
+          expMap.set(
+            'EGRESOS_CONSOLIDADOS',
+            Number(((expMap.get('EGRESOS_CONSOLIDADOS') ?? 0) + r.totalEgresos).toFixed(2))
+          );
+        }
+      }
     }
 
-    if (chartData.length > 0) {
-       let finalChartY = type === 'CONSOLIDADO' ? ((doc as any).lastAutoTable.finalY + 15) : (afterTableY + 20);
-       if (finalChartY + 95 > 290) { // Using 95 as required space
-          doc.addPage();
-          finalChartY = 20;
-       }
-       const imgData = render3DPieChartToDataURL(chartData, type === 'CONSOLIDADO' ? 'Balance General' : `Gráfico de ${type === 'INGRESO' ? 'Ingresos' : 'Egresos'}`);
-       if (imgData) {
-          doc.addImage(imgData, 'PNG', 25, finalChartY, 160, 120); // Give it more width/height so legends are clearer
-       }
+    const toSlices = (m: Map<string, number>): CategorySlice[] =>
+      Array.from(m.entries())
+        .filter(([, val]) => val > 0)
+        .map(([name, value]) => ({ name, value }))
+        .sort((a, b) => b.value - a.value);
+
+    return {
+      incomeCategories: toSlices(incMap),
+      expenseCategories: toSlices(expMap),
+    };
+  }, [isVocal, transactions, filteredResumenes, startMonth, endMonth]);
+
+  const metrics = useMemo(() => {
+    const totalIngresos = filteredResumenes.reduce((acc, r) => acc + Number(r.totalRecaudado || 0), 0);
+    const totalEgresos = filteredResumenes.reduce((acc, r) => acc + Number(r.totalEgresos || 0), 0);
+    const totalKwh = filteredResumenes.reduce((acc, r) => acc + Number(r.totalKwh || 0), 0);
+    const saldoNeto = Number((totalIngresos - totalEgresos).toFixed(2));
+
+    let totalFacturadoRange = 0;
+    let totalPendienteRange = 0;
+
+    if (!isVocal && allConsumptions.length > 0) {
+      const inRange = allConsumptions.filter(
+        (c) => c.estadoPago !== 'ANULADO' && c.mes >= startMonth && c.mes <= endMonth
+      );
+      totalFacturadoRange = inRange.reduce((acc, c) => acc + Number(c.montoCalculado || 0), 0);
+      totalPendienteRange = inRange
+        .filter((c) => c.estadoPago === 'PENDIENTE' || c.estadoPago === 'PARCIAL')
+        .reduce((acc, c) => acc + Number(c.saldo || 0), 0);
+    } else {
+      totalFacturadoRange = filteredResumenes.reduce(
+        (acc, r) => acc + Number(r.facturadoMes ?? r.totalRecaudado ?? 0),
+        0
+      );
+      const latestWithMorosity = [...filteredResumenes]
+        .reverse()
+        .find((r) => r.morosidadPendiente !== undefined);
+      totalPendienteRange = Number(latestWithMorosity?.morosidadPendiente ?? 0);
     }
 
-      doc.save(`Reporte_${type}.pdf`);
-      toast.success('Reporte generado y descargado con éxito.', { id: toastId });
-    } catch (error) {
-      console.error('Error generating PDF:', error);
-      toast.error('Error al generar el reporte.', { id: toastId });
+    const morosidadIndexPct =
+      totalFacturadoRange > 0
+        ? Number(((totalPendienteRange / totalFacturadoRange) * 100).toFixed(1))
+        : 0;
+
+    const totalFinesPending = pendingFines.reduce(
+      (acc, f) => acc + Number(f.saldo ?? f.monto ?? 0),
+      0
+    );
+
+    return {
+      totalIngresos: Number(totalIngresos.toFixed(2)),
+      totalEgresos: Number(totalEgresos.toFixed(2)),
+      saldoNeto,
+      totalKwh: Number(totalKwh.toFixed(2)),
+      totalFacturadoRange: Number(totalFacturadoRange.toFixed(2)),
+      totalPendienteRange: Number(totalPendienteRange.toFixed(2)),
+      morosidadIndexPct,
+      totalFinesPending: Number(totalFinesPending.toFixed(2)),
+    };
+  }, [filteredResumenes, isVocal, allConsumptions, pendingFines, startMonth, endMonth]);
+
+  const applyPreset = (monthsBack: number | 'YEAR' | 'ALL') => {
+    setEndMonth(currentMonth);
+    if (monthsBack === 'YEAR') {
+      setStartMonth(`${currentMonth.slice(0, 4)}-01`);
+    } else if (monthsBack === 'ALL') {
+      const oldest = resumenes
+        .map((r) => r.periodo)
+        .filter((p) => /^\d{4}-\d{2}$/.test(p))
+        .sort()[0];
+      setStartMonth(oldest || getOffsetMonth(currentMonth, -11));
+    } else {
+      setStartMonth(getOffsetMonth(currentMonth, -(monthsBack - 1)));
     }
   };
 
-  const handleExportExcel = () => {
-    const txSorted = [...filteredTransactions].sort((a, b) => new Date(a.fecha).getTime() - new Date(b.fecha).getTime());
-
-    const ingresosData = txSorted.filter(t => t.tipo === 'INGRESO').map(t => {
-      const client = clients.find(c => c.id === t.clientId);
-      const clientName = client ? `${client.apellidos}, ${client.nombres}` : '';
-      let supplyCode = t.codigoSuministro || '';
-      if (!supplyCode && t.referencia) {
-        const match = t.referencia.match(/SUM-\d+/i);
-        if (match) supplyCode = match[0].toUpperCase();
-      }
-      if (!supplyCode && t.descripcion) {
-        const match = t.descripcion.match(/SUM-\d+/i);
-        if (match) supplyCode = match[0].toUpperCase();
-      }
-      return {
-        Fecha: format(new Date(t.fecha), 'dd/MM/yyyy HH:mm'),
-        Comprobante: t.comprobante || '',
-        Suministro: supplyCode || 'N/A',
-        Cliente: clientName || 'General',
-        Categoría: t.categoria,
-        Descripción: t.descripcion,
-        'Ingreso (S/)': t.monto
-      };
-    });
-    const totalIngresosMonto = txSorted.filter(t => t.tipo === 'INGRESO').reduce((acc, t) => acc + t.monto, 0);
-    ingresosData.push({ Fecha: 'TOTAL GENERAL', Comprobante: '', Suministro: '', Cliente: '', Categoría: '', Descripción: '', 'Ingreso (S/)': totalIngresosMonto });
-
-    const egresosData = txSorted.filter(t => t.tipo === 'EGRESO').map(t => {
-      const client = clients.find(c => c.id === t.clientId);
-      const clientName = client ? `${client.apellidos}, ${client.nombres}` : '';
-      let supplyCode = t.codigoSuministro || '';
-      if (!supplyCode && t.referencia) {
-        const match = t.referencia.match(/SUM-\d+/i);
-        if (match) supplyCode = match[0].toUpperCase();
-      }
-      if (!supplyCode && t.descripcion) {
-        const match = t.descripcion.match(/SUM-\d+/i);
-        if (match) supplyCode = match[0].toUpperCase();
-      }
-      return {
-        Fecha: format(new Date(t.fecha), 'dd/MM/yyyy HH:mm'),
-        Comprobante: t.comprobante || '',
-        Suministro: supplyCode || 'N/A',
-        'Cliente / Destinatario': clientName || t.destinatario || 'General',
-        Categoría: t.categoria,
-        Descripción: t.descripcion,
-        'Egreso (S/)': t.monto
-      };
-    });
-    const totalEgresosMonto = txSorted.filter(t => t.tipo === 'EGRESO').reduce((acc, t) => acc + t.monto, 0);
-    egresosData.push({ Fecha: 'TOTAL GENERAL', Comprobante: '', Suministro: '', 'Cliente / Destinatario': '', Categoría: '', Descripción: '', 'Egreso (S/)': totalEgresosMonto });
-
-    const consolidatedMap: Record<string, { categoria: string, ingreso: number, egreso: number }> = {};
-    txSorted.forEach(t => {
-      const key = t.categoria;
-      if (!consolidatedMap[key]) {
-        consolidatedMap[key] = { categoria: t.categoria, ingreso: 0, egreso: 0 };
-      }
-      if (t.tipo === 'INGRESO') consolidatedMap[key].ingreso += t.monto;
-      else consolidatedMap[key].egreso += t.monto;
-    });
-
-    const consolidadoData: any[] = Object.values(consolidatedMap).map(item => ({
-      Categoría: item.categoria,
-      'Ingresos (S/)': item.ingreso,
-      'Egresos (S/)': item.egreso
+  const handleExportExcel = async () => {
+    const rows = filteredResumenes.map((r) => ({
+      Periodo: r.periodo,
+      Socios: r.totalSocios,
+      Usuarios: r.totalUsuarios,
+      Consumo_kWh: r.totalKwh,
+      Facturado_S: r.facturadoMes ?? 0,
+      Ingresos_S: r.totalRecaudado,
+      Egresos_S: r.totalEgresos,
+      Saldo_Neto_S: Number((r.totalRecaudado - r.totalEgresos).toFixed(2)),
+      Morosidad_Pendiente_S: r.morosidadPendiente ?? 0,
     }));
-    consolidadoData.push({
-      Categoría: 'TOTAL GENERAL',
-      'Ingresos (S/)': totalIngresosMonto,
-      'Egresos (S/)': totalEgresosMonto
-    });
 
-    const morosidadData = [{
-      'Balance Final (S/)': totalIngresosMonto - totalEgresosMonto,
-      'Recibos Vencidos (Toda la deuda)': totalRecibosVencidos,
-      'Monto Total en Deuda (S/)': montoTotalDeuda,
-      'Índice de Morosidad (%)': indiceMorosidad
-    }];
+    await exportRowsToExcel(
+      rows,
+      'Reporte_Consolidado',
+      `Reporte_PACCHA_${startMonth}_a_${endMonth}.xlsx`
+    );
 
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(ingresosData), "Ingresos");
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(egresosData), "Egresos");
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(consolidadoData), "Consolidado");
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(morosidadData), "Resumen");
-    XLSX.writeFile(wb, `Reporte_General_${format(new Date(), 'yyyyMMdd')}.xlsx`);
+    if (user && userRole) {
+      await appendAuditLog({
+        uid: user.uid,
+        rol: userRole,
+        usuarioEmail: user.email || undefined,
+        accion: 'REPORTE',
+        modulo: 'REPORTES',
+        documentoAfectado: `reportes/excel_${startMonth}_${endMonth}`,
+        valoresAntes: null,
+        valoresDespues: { formato: 'XLSX', periodos: rows.length },
+      });
+    }
+    toast.success('Reporte consolidado exportado a Excel.');
   };
 
-  // Ingresos por categoría
-  const ingresosPorCategoria = filteredTransactions
-    .filter(t => t.tipo === 'INGRESO')
-    .reduce((acc, t) => {
-      acc[t.categoria] = (acc[t.categoria] || 0) + t.monto;
-      return acc;
-    }, {} as Record<string, number>);
+  const handleExportPdf = async () => {
+    await exportTableToPdf({
+      title: `Reporte Consolidado (${startMonth} a ${endMonth})`,
+      subtitle: `Índice de morosidad: ${metrics.morosidadIndexPct}% · Emitido ${getLimaDateString()}`,
+      headers: ['Período', 'Socios', 'Usuarios', 'kWh', 'Ingresos', 'Egresos', 'Saldo Neto'],
+      rows: filteredResumenes.map((r) => [
+        r.periodo,
+        r.totalSocios,
+        r.totalUsuarios,
+        `${Number(r.totalKwh).toFixed(2)} kWh`,
+        formatCurrency(r.totalRecaudado),
+        formatCurrency(r.totalEgresos),
+        formatCurrency(r.totalRecaudado - r.totalEgresos),
+      ]),
+      filename: `Reporte_PACCHA_${startMonth}_a_${endMonth}.pdf`,
+      landscape: true,
+    });
 
-  const pieDataIngresos = Object.keys(ingresosPorCategoria).map(key => ({
-    name: key,
-    value: ingresosPorCategoria[key]
-  }));
+    if (user && userRole) {
+      await appendAuditLog({
+        uid: user.uid,
+        rol: userRole,
+        usuarioEmail: user.email || undefined,
+        accion: 'REPORTE',
+        modulo: 'REPORTES',
+        documentoAfectado: `reportes/pdf_${startMonth}_${endMonth}`,
+        valoresAntes: null,
+        valoresDespues: { formato: 'PDF', periodos: filteredResumenes.length },
+      });
+    }
+    toast.success('Reporte consolidado exportado a PDF.');
+  };
 
-  // Egresos por categoría
-  const egresosPorCategoria = filteredTransactions
-    .filter(t => t.tipo === 'EGRESO')
-    .reduce((acc, t) => {
-      acc[t.categoria] = (acc[t.categoria] || 0) + t.monto;
-      return acc;
-    }, {} as Record<string, number>);
+  if (loading) {
+    return (
+      <LoadingState
+        title="Cargando Reportes"
+        description="Consolidando resúmenes mensuales, categorías e índices de morosidad..."
+      />
+    );
+  }
 
-  const pieDataEgresos = Object.keys(egresosPorCategoria).map(key => ({
-    name: key,
-    value: egresosPorCategoria[key]
-  }));
-
-  const pieDataConsolidado = [
-    { name: 'Ingresos', value: filteredTransactions.filter(t => t.tipo === 'INGRESO').reduce((acc, t) => acc + t.monto, 0) },
-    { name: 'Egresos', value: filteredTransactions.filter(t => t.tipo === 'EGRESO').reduce((acc, t) => acc + t.monto, 0) }
-  ].filter(d => d.value > 0);
+  if (error) {
+    return <ErrorState description={error} onRetry={() => window.location.reload()} />;
+  }
 
   return (
     <div className="space-y-6">
-      <div className="sm:flex sm:items-center sm:justify-between">
+      {/* Header */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold leading-7 text-slate-100 sm:truncate sm:text-3xl sm:tracking-tight">
-            Reportes y Estadísticas Financieras
+          <h2 className="text-2xl font-bold text-slate-100 flex items-center gap-2.5">
+            <PieChartIcon className="w-6 h-6 text-[#3B82F6]" />
+            <span>Reportes Consolidados e Indicadores</span>
           </h2>
-          <p className="mt-1 text-sm text-slate-400">
-            Análisis financiero, recaudación e índice de morosidad.
+          <p className="text-sm text-slate-400 mt-1">
+            Análisis por rango de fechas, índice de morosidad, distribución por categoría y exportación institucional.
           </p>
         </div>
-        <div className="mt-4 sm:mt-0 flex flex-wrap gap-2">
-          <Button variant="outline" onClick={() => handleExportPDF('INGRESO')}>
-            <FileText className="-ml-1 mr-2 h-5 w-5" />
-            PDF Ingresos
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void handleExportExcel()}
+            className="gap-1.5"
+          >
+            <Download className="w-4 h-4 text-emerald-400" />
+            <span>Excel</span>
           </Button>
-          <Button variant="outline" onClick={() => handleExportPDF('EGRESO')}>
-            <FileText className="-ml-1 mr-2 h-5 w-5" />
-            PDF Egresos
-          </Button>
-          <Button variant="outline" onClick={() => handleExportPDF('CONSOLIDADO')}>
-            <FileText className="-ml-1 mr-2 h-5 w-5" />
-            PDF Consolidado
-          </Button>
-          <Button onClick={handleExportExcel}>
-            <Download className="-ml-1 mr-2 h-5 w-5" />
-            Excel Consolidado
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void handleExportPdf()}
+            className="gap-1.5"
+          >
+            <FileText className="w-4 h-4 text-blue-400" />
+            <span>PDF</span>
           </Button>
         </div>
       </div>
 
-      <div className="space-y-6">
+      {/* Date Range Filters */}
+      <Card>
+        <CardContent className="p-4 flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Desde período</label>
+              <input
+                type="month"
+                value={startMonth}
+                onChange={(e) => setStartMonth(e.target.value)}
+                className="px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Hasta período</label>
+              <input
+                type="month"
+                value={endMonth}
+                onChange={(e) => setEndMonth(e.target.value)}
+                className="px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" size="sm" variant="outline" onClick={() => applyPreset(3)}>
+              3 meses
+            </Button>
+            <Button type="button" size="sm" variant="outline" onClick={() => applyPreset(6)}>
+              6 meses
+            </Button>
+            <Button type="button" size="sm" variant="outline" onClick={() => applyPreset('YEAR')}>
+              Año {currentMonth.slice(0, 4)}
+            </Button>
+            <Button type="button" size="sm" variant="outline" onClick={() => applyPreset('ALL')}>
+              Histórico completo
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Summary KPIs + Morosity Index */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         <Card>
-          <CardContent className="p-4 bg-slate-800/30 border-b border-slate-800 flex flex-wrap gap-4 items-end">
-            <div>
-              <label className="block text-sm font-medium text-slate-400 mb-1">Fecha Inicio</label>
-              <div className="relative">
-                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                  <Calendar className="h-4 w-4 text-slate-500" />
-                </div>
-                <input
-                  type="date"
-                  value={startDate}
-                  onChange={(e) => setStartDate(e.target.value)}
-                  className="block w-full pl-10 pr-3 py-2 border border-slate-700 rounded-md bg-[#0B0E14] text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500 sm:text-sm"
-                />
-              </div>
+          <CardContent className="p-4">
+            <p className="text-xs text-slate-400">Ingresos del Rango</p>
+            <p className="text-xl font-bold font-mono text-emerald-400 mt-1 tabular-nums">
+              {formatCurrency(metrics.totalIngresos)}
+            </p>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="p-4">
+            <p className="text-xs text-slate-400">Egresos del Rango</p>
+            <p className="text-xl font-bold font-mono text-red-400 mt-1 tabular-nums">
+              {formatCurrency(metrics.totalEgresos)}
+            </p>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="p-4">
+            <p className="text-xs text-slate-400">Resultado Neto</p>
+            <p
+              className={`text-xl font-bold font-mono mt-1 tabular-nums ${
+                metrics.saldoNeto >= 0 ? 'text-emerald-400' : 'text-red-400'
+              }`}
+            >
+              {formatCurrency(metrics.saldoNeto)}
+            </p>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="p-4">
+            <p className="text-xs text-slate-400">Energía Consumida</p>
+            <p className="text-xl font-bold font-mono text-blue-400 mt-1 tabular-nums">
+              {metrics.totalKwh.toFixed(1)} kWh
+            </p>
+          </CardContent>
+        </Card>
+        <Card className="border-amber-500/30">
+          <CardContent className="p-4">
+            <div className="flex items-center justify-between">
+              <p className="text-xs text-slate-400">Índice de Morosidad</p>
+              <AlertTriangle className="w-4 h-4 text-amber-400" />
             </div>
-            <div>
-              <label className="block text-sm font-medium text-slate-400 mb-1">Fecha Fin</label>
-              <div className="relative">
-                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                  <Calendar className="h-4 w-4 text-slate-500" />
+            <p className="text-xl font-bold font-mono text-amber-400 mt-1 tabular-nums">
+              {metrics.morosidadIndexPct}%
+            </p>
+            <p className="text-[11px] text-slate-400 font-mono mt-0.5">
+              Pendiente: {formatCurrency(metrics.totalPendienteRange)}
+            </p>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Category Pie Charts */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <Card>
+          <CardHeader className="py-4">
+            <CardTitle>Distribución de Ingresos por Categoría</CardTitle>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Consumo eléctrico, ventas de nuevos servicios, reconexiones, multas y aportes
+            </p>
+          </CardHeader>
+          <CardContent className="p-5">
+            <Suspense
+              fallback={
+                <div className="h-64 flex items-center justify-center text-xs text-slate-400">
+                  Cargando gráfico...
                 </div>
-                <input
-                  type="date"
-                  value={endDate}
-                  onChange={(e) => setEndDate(e.target.value)}
-                  className="block w-full pl-10 pr-3 py-2 border border-slate-700 rounded-md bg-[#0B0E14] text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500 sm:text-sm"
-                />
-              </div>
-            </div>
-            {(startDate || endDate) && (
-              <Button variant="outline" onClick={() => { setStartDate(''); setEndDate(''); }}>
-                Limpiar Filtros
-              </Button>
-            )}
+              }
+            >
+              <LazyCategoryPieChart
+                data={incomeCategories}
+                variant="income"
+                emptyLabel="Sin ingresos por categoría registrados en este rango."
+              />
+            </Suspense>
           </CardContent>
         </Card>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          <Card className="lg:col-span-2">
-            <CardHeader>
-              <CardTitle>Resumen Financiero</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="bg-emerald-500/10 p-4 rounded-xl border border-emerald-500/20">
-                  <p className="text-sm font-medium text-emerald-400">Total Ingresos</p>
-                  <p className="text-2xl font-bold text-emerald-300 mt-1">
-                    {formatCurrency(filteredTransactions.filter(t => t.tipo === 'INGRESO').reduce((a, b) => a + b.monto, 0))}
-                  </p>
+        <Card>
+          <CardHeader className="py-4">
+            <CardTitle>Distribución de Egresos por Categoría</CardTitle>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Sueldos, mantenimiento, materiales, equipos y gastos administrativos
+            </p>
+          </CardHeader>
+          <CardContent className="p-5">
+            <Suspense
+              fallback={
+                <div className="h-64 flex items-center justify-center text-xs text-slate-400">
+                  Cargando gráfico...
                 </div>
-                <div className="bg-red-500/10 p-4 rounded-xl border border-red-500/20">
-                  <p className="text-sm font-medium text-red-400">Total Egresos</p>
-                  <p className="text-2xl font-bold text-red-300 mt-1">
-                    {formatCurrency(filteredTransactions.filter(t => t.tipo === 'EGRESO').reduce((a, b) => a + b.monto, 0))}
-                  </p>
-                </div>
-                <div className="bg-blue-500/10 p-4 rounded-xl border border-blue-500/20">
-                  <p className="text-sm font-medium text-blue-400">Balance</p>
-                  <p className="text-2xl font-bold text-blue-300 mt-1">
-                    {formatCurrency(
-                      filteredTransactions.filter(t => t.tipo === 'INGRESO').reduce((a, b) => a + b.monto, 0) -
-                      filteredTransactions.filter(t => t.tipo === 'EGRESO').reduce((a, b) => a + b.monto, 0)
-                    )}
-                  </p>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader>
-              <CardTitle>Resumen de Morosidad</CardTitle>
-            </CardHeader>
-            <CardContent>
-                 <div className="grid grid-cols-1 sm:grid-cols-1 gap-4">
-                     <div className="bg-red-500/10 p-3 rounded-xl border border-red-500/20 flex justify-between items-center">
-                         <p className="text-sm font-medium text-red-400">Recibos Vencidos</p>
-                         <p className="text-lg font-bold text-red-300">{totalRecibosVencidos}</p>
-                     </div>
-                     <div className="bg-red-500/10 p-3 rounded-xl border border-red-500/20 flex justify-between items-center">
-                         <p className="text-sm font-medium text-red-400">Monto en Deuda</p>
-                         <p className="text-lg font-bold text-red-300">
-                             {formatCurrency(montoTotalDeuda)}
-                         </p>
-                     </div>
-                     <div className="bg-slate-500/10 p-3 rounded-xl border border-slate-500/20 flex justify-between items-center">
-                         <p className="text-sm font-medium text-slate-400">Morosidad</p>
-                         <p className="text-lg font-bold text-slate-300">
-                             {indiceMorosidad}%
-                         </p>
-                     </div>
-                 </div>
-            </CardContent>
-          </Card>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          <Card>
-            <CardHeader>
-              <CardTitle>Gráfico de Ingresos</CardTitle>
-            </CardHeader>
-            <CardContent className="flex justify-center">
-              {pieDataIngresos.length > 0 ? (
-                <div className="h-80 w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <PieChart margin={{ bottom: 20 }}>
-                      <defs>
-                        <filter id="shadow3d" x="-20%" y="-20%" width="140%" height="140%">
-                          <feDropShadow dx="3" dy="8" stdDeviation="4" floodOpacity="0.6" floodColor="#000000" />
-                          <feComponentTransfer><feFuncA type="linear" slope="0.8"/></feComponentTransfer>
-                        </filter>
-                      </defs>
-                      <Pie
-                        data={pieDataIngresos}
-                        cx="50%"
-                        cy="50%"
-                        labelLine={false}
-                        outerRadius={80}
-                        fill="#8884d8"
-                        dataKey="value"
-                        filter="url(#shadow3d)"
-                        label={({ name, percent }) => `${(percent * 100).toFixed(0)}%`}
-                      >
-                        {pieDataIngresos.map((entry, index) => (
-                          <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
-                        ))}
-                      </Pie>
-                      <Tooltip 
-                        formatter={(value) => formatCurrency(value as number)}
-                        contentStyle={{ borderRadius: '8px', border: '1px solid #334155', backgroundColor: '#0F172A', color: '#E2E8F0', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.3)' }}
-                      />
-                      <Legend />
-                    </PieChart>
-                  </ResponsiveContainer>
-                </div>
-              ) : (
-                  <div className="h-64 flex items-center justify-center text-slate-500">
-                      Sin datos
-                  </div>
-              )}
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader>
-              <CardTitle>Gráfico de Egresos</CardTitle>
-            </CardHeader>
-            <CardContent className="flex justify-center">
-              {pieDataEgresos.length > 0 ? (
-                 <div className="h-80 w-full">
-                   <ResponsiveContainer width="100%" height="100%">
-                     <PieChart margin={{ bottom: 20 }}>
-                       <defs>
-                        <filter id="shadow3d" x="-20%" y="-20%" width="140%" height="140%">
-                          <feDropShadow dx="3" dy="8" stdDeviation="4" floodOpacity="0.6" floodColor="#000000" />
-                          <feComponentTransfer><feFuncA type="linear" slope="0.8"/></feComponentTransfer>
-                        </filter>
-                       </defs>
-                       <Pie
-                         data={pieDataEgresos}
-                         cx="50%"
-                         cy="50%"
-                         labelLine={false}
-                         outerRadius={80}
-                         fill="#8884d8"
-                         dataKey="value"
-                         filter="url(#shadow3d)"
-                         label={({ name, percent }) => `${(percent * 100).toFixed(0)}%`}
-                       >
-                         {pieDataEgresos.map((entry, index) => (
-                           <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
-                         ))}
-                       </Pie>
-                       <Tooltip 
-                         formatter={(value) => formatCurrency(value as number)}
-                         contentStyle={{ borderRadius: '8px', border: '1px solid #334155', backgroundColor: '#0F172A', color: '#E2E8F0', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.3)' }}
-                       />
-                       <Legend />
-                     </PieChart>
-                   </ResponsiveContainer>
-                 </div>
-              ) : (
-                   <div className="h-64 flex items-center justify-center text-slate-500">
-                       Sin datos
-                   </div>
-              )}
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader>
-              <CardTitle>Balance General</CardTitle>
-            </CardHeader>
-            <CardContent className="flex justify-center">
-              {pieDataConsolidado.length > 0 ? (
-                 <div className="h-80 w-full">
-                   <ResponsiveContainer width="100%" height="100%">
-                     <PieChart margin={{ bottom: 20 }}>
-                       <defs>
-                        <filter id="shadow3d" x="-20%" y="-20%" width="140%" height="140%">
-                          <feDropShadow dx="3" dy="8" stdDeviation="4" floodOpacity="0.6" floodColor="#000000" />
-                          <feComponentTransfer><feFuncA type="linear" slope="0.8"/></feComponentTransfer>
-                        </filter>
-                       </defs>
-                       <Pie
-                         data={pieDataConsolidado}
-                         cx="50%"
-                         cy="50%"
-                         labelLine={false}
-                         outerRadius={80}
-                         fill="#8884d8"
-                         dataKey="value"
-                         filter="url(#shadow3d)"
-                         label={({ name, percent }) => `${(percent * 100).toFixed(0)}%`}
-                       >
-                         {pieDataConsolidado.map((entry, index) => (
-                           <Cell key={`cell-${index}`} fill={entry.name === 'Ingresos' ? '#10B981' : '#EF4444'} />
-                         ))}
-                       </Pie>
-                       <Tooltip 
-                         formatter={(value) => formatCurrency(value as number)}
-                         contentStyle={{ borderRadius: '8px', border: '1px solid #334155', backgroundColor: '#0F172A', color: '#E2E8F0', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.3)' }}
-                       />
-                       <Legend />
-                     </PieChart>
-                   </ResponsiveContainer>
-                 </div>
-              ) : (
-                   <div className="h-64 flex items-center justify-center text-slate-500">
-                       Sin datos
-                   </div>
-              )}
-            </CardContent>
-          </Card>
-        </div>
+              }
+            >
+              <LazyCategoryPieChart
+                data={expenseCategories}
+                variant="expense"
+                emptyLabel="Sin egresos por categoría registrados en este rango."
+              />
+            </Suspense>
+          </CardContent>
+        </Card>
       </div>
+
+      {/* Consolidated Monthly Chart */}
+      {consolidatedRows.length > 0 && (
+        <Card>
+          <CardHeader className="py-4">
+            <CardTitle className="flex items-center gap-2">
+              <TrendingUp className="w-4 h-4 text-[#10B981]" />
+              <span>Comparativo Consolidado Mensual</span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="p-5">
+            <Suspense
+              fallback={
+                <div className="h-72 flex items-center justify-center text-xs text-slate-400">
+                  Cargando gráfico...
+                </div>
+              }
+            >
+              <LazyConsolidatedComparisonChart data={consolidatedRows} />
+            </Suspense>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Consolidated Table */}
+      <Card>
+        <CardHeader className="py-4 flex flex-row items-center justify-between">
+          <div>
+            <CardTitle>Detalle Consolidado por Período ({filteredResumenes.length})</CardTitle>
+            {!isVocal && pendingConsumptions.length > 0 && (
+              <p className="text-xs text-slate-400 mt-0.5">
+                Recibos pendientes globales: {pendingConsumptions.length} · Multas pendientes:{' '}
+                {pendingFines.length} ({formatCurrency(metrics.totalFinesPending)})
+              </p>
+            )}
+          </div>
+          {isVocal && <Badge variant="info">Acceso Consolidado Vocal</Badge>}
+        </CardHeader>
+        <CardContent className="p-0">
+          {filteredResumenes.length === 0 ? (
+            <div className="p-6">
+              <EmptyState
+                title="Sin resúmenes en el rango seleccionado"
+                description="Amplíe el rango de fechas o registre operaciones en Finanzas y Consumo para generar resúmenes mensuales."
+              />
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-800 bg-slate-900/60 text-[11px] uppercase text-slate-400">
+                    <th className="py-3 px-4">Período</th>
+                    <th className="py-3 px-4 text-right">Socios / Usuarios</th>
+                    <th className="py-3 px-4 text-right">Consumo kWh</th>
+                    <th className="py-3 px-4 text-right">Facturado</th>
+                    <th className="py-3 px-4 text-right">Ingresos</th>
+                    <th className="py-3 px-4 text-right">Egresos</th>
+                    <th className="py-3 px-4 text-right">Saldo Neto</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70 text-xs">
+                  {filteredResumenes.map((r) => {
+                    const saldo = Number((r.totalRecaudado - r.totalEgresos).toFixed(2));
+                    return (
+                      <tr key={r.id} className="hover:bg-slate-800/30">
+                        <td className="py-3 px-4 font-mono font-semibold text-slate-200">
+                          {formatLimaMonthLabel(r.periodo)} ({r.periodo})
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-300">
+                          {r.totalSocios} / {r.totalUsuarios}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-blue-400">
+                          {Number(r.totalKwh).toFixed(2)} kWh
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-300">
+                          {r.facturadoMes !== undefined ? formatCurrency(r.facturadoMes) : '—'}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-400 font-semibold">
+                          {formatCurrency(r.totalRecaudado)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-red-400">
+                          {formatCurrency(r.totalEgresos)}
+                        </td>
+                        <td
+                          className={`py-3 px-4 text-right font-mono tabular-nums font-bold ${
+                            saldo >= 0 ? 'text-emerald-400' : 'text-red-400'
+                          }`}
+                        >
+                          {formatCurrency(saldo)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
     </div>
   );
 }

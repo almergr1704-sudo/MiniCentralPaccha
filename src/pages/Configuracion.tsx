@@ -1,1081 +1,1302 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Settings, Save, KeyRound, Database, BookOpen, Download, Trash2, RotateCcw } from 'lucide-react';
-import { useAppContext } from '../store/AppContext';
-import { Card, CardContent, CardTitle, Button } from '../components/ui';
-import { useConfirm } from '../components/ui/ConfirmDialog';
-import bcrypt from 'bcryptjs';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import {
+  AlertTriangle,
+  BookOpen,
+  CheckCircle2,
+  Database,
+  Download,
+  FileJson,
+  FileSpreadsheet,
+  Hash,
+  KeyRound,
+  Lock,
+  MessageCircle,
+  Plus,
+  QrCode,
+  RefreshCw,
+  Save,
+  Settings,
+  Shield,
+  ShieldCheck,
+  Trash2,
+  UserCheck,
+  Users,
+} from 'lucide-react';
 import { toast } from 'react-hot-toast';
-import { jsPDF } from 'jspdf';
-import { PasswordStrengthIndicator, evaluatePasswordStrength } from '../components/PasswordStrengthIndicator';
-import html2canvas from 'html2canvas';
-import ManualCapture from '../components/ManualCapture';
-import ComiteDirectivo from '../components/ComiteDirectivo';
-import { useFormPristine } from '../hooks/useFormPristine';
+import { useAuth } from '../contexts/AuthContext';
+import { ROLE_LABELS } from '../config/permissions';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, useConfirm } from '../components/ui';
+import {
+  CommitteeRecord,
+  createCommittee,
+  DEFAULT_GLOBAL_SETTINGS,
+  saveGlobalSettings,
+  subscribeCommittees,
+  subscribeGlobalSettings,
+  toggleCommitteeActive,
+} from '../services/settingsService';
+import {
+  ClientRecord,
+  getClientDisplayName,
+  subscribeAllClients,
+  subscribeSuppliesInfo,
+  SupplyInfoRecord,
+} from '../services/clientsService';
+import {
+  CounterRecord,
+  initializeCounterAsAdmin,
+  listCounters,
+} from '../services/counterService';
+import { disableOwnMfa, enableOwnMfa, roleRequires2FA } from '../services/usersService';
+import {
+  downloadBackupAsExcel,
+  downloadBackupAsJson,
+  executeVerifiedAdminDatabaseReset,
+} from '../services/backupService';
+import { generateUserManualPDF } from '../lib/manualPdf';
+import {
+  buildOtpAuthUri,
+  generateBackupCodes,
+  generateBase32Secret,
+  generateTotpQrDataUrl,
+} from '../lib/totp';
+import { CounterType, GlobalSettings } from '../schemas';
+import { formatLimaDateTime, getLimaDateString, getLimaYear } from '../lib/timezone';
+
+interface CommitteeRoleSelection {
+  clientId: string;
+  supplyCodeExonerado: string;
+}
+
+const EMPTY_ROLE: CommitteeRoleSelection = { clientId: '', supplyCodeExonerado: '' };
+
+const COUNTER_TYPES: { tipo: CounterType; label: string }[] = [
+  { tipo: 'REC', label: 'Recibos de Consumo (REC)' },
+  { tipo: 'S', label: 'Suministros (S)' },
+  { tipo: 'VS', label: 'Venta de Servicios (VS)' },
+  { tipo: 'TR', label: 'Transacciones de Caja (TR)' },
+];
 
 export default function Configuracion() {
-  const { settings, updateSettings, userRole, user, updateAdmin, admins, mustChangePassword, seedDatabaseFromBackup, resetDatabase, initializeCounter } = useAppContext();
+  const { user, profile, userRole, mustChangePassword } = useAuth();
   const { confirm } = useConfirm();
-  const [configTab, setConfigTab] = useState<'operativa' | 'comite' | 'cuenta' | 'datos_manuales'>(() => {
-    if (userRole === 'OPERATOR') return 'cuenta';
-    return userRole === 'ADMIN' ? 'operativa' : 'comite';
-  });
-  const [isCapturing, setIsCapturing] = useState(false);
+  const navigate = useNavigate();
+  const isAdmin = userRole === 'ADMIN';
+  const supports2FA = userRole ? roleRequires2FA(userRole) : false;
+  const canReadDirectory =
+    userRole === 'ADMIN' ||
+    userRole === 'TESORERO' ||
+    userRole === 'FISCALIZADOR' ||
+    userRole === 'OPERATOR' ||
+    userRole === 'SECRETARIO';
 
-  const initialSettings = useMemo(() => ({
-    costoSocio: settings?.costoSocio ?? 0.20,
-    costoUsuario: settings?.costoUsuario ?? 0.30,
-    costoTrifasico: settings?.costoTrifasico ?? 0.00,
-    multaReunion: settings?.multaReunion ?? 40,
-    costoReconexion: settings?.costoReconexion ?? 0.00,
-    consumoMinimo: settings?.consumoMinimo ?? 6.00,
-    ventaNuevoServicio: settings?.ventaNuevoServicio ?? 0.00
-  }), [settings]);
+  const [settings, setSettings] = useState<GlobalSettings>(DEFAULT_GLOBAL_SETTINGS);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [comites, setComites] = useState<CommitteeRecord[]>([]);
+  const [clients, setClients] = useState<ClientRecord[]>([]);
+  const [supplies, setSupplies] = useState<SupplyInfoRecord[]>([]);
 
-  const [formData, setFormData] = useState(initialSettings);
+  // New committee period form (ADMIN)
+  const [showCommitteeForm, setShowCommitteeForm] = useState(false);
+  const [nombrePeriodo, setNombrePeriodo] = useState('');
+  const [fechaInicio, setFechaInicio] = useState(getLimaDateString());
+  const [fechaFin, setFechaFin] = useState(getLimaDateString());
+  const [presidente, setPresidente] = useState<CommitteeRoleSelection>(EMPTY_ROLE);
+  const [secretario, setSecretario] = useState<CommitteeRoleSelection>(EMPTY_ROLE);
+  const [tesorero, setTesorero] = useState<CommitteeRoleSelection>(EMPTY_ROLE);
+  const [fiscalizador, setFiscalizador] = useState<CommitteeRoleSelection>(EMPTY_ROLE);
+  const [vocal, setVocal] = useState<CommitteeRoleSelection>(EMPTY_ROLE);
+  const [savingComite, setSavingComite] = useState(false);
+
+  // 2FA TOTP Enrollment State (ADMIN & TESORERO)
+  const [mfaSetupOpen, setMfaSetupOpen] = useState(false);
+  const [mfaSecret, setMfaSecret] = useState('');
+  const [mfaQrDataUrl, setMfaQrDataUrl] = useState('');
+  const [mfaBackupCodes, setMfaBackupCodes] = useState<string[]>([]);
+  const [mfaVerifyCode, setMfaVerifyCode] = useState('');
+  const [mfaSubmitting, setMfaSubmitting] = useState(false);
+
+  // Counters Initialization State
+  const [counters, setCounters] = useState<CounterRecord[]>([]);
+  const [loadingCounters, setLoadingCounters] = useState(false);
+  const [counterTipo, setCounterTipo] = useState<CounterType>('REC');
+  const [counterAnio, setCounterAnio] = useState<number>(getLimaYear());
+  const [counterInitial, setCounterInitial] = useState<string>('0');
+  const [savingCounter, setSavingCounter] = useState(false);
+
+  // Manual PDF State
+  const [generatingManual, setGeneratingManual] = useState(false);
+
+  // Backup & 3-Gate Database Reset State (ADMIN)
+  const [downloadingBackup, setDownloadingBackup] = useState<'JSON' | 'EXCEL' | null>(null);
+  const [backupDownloadedInSession, setBackupDownloadedInSession] = useState(false);
+  const [backupInfoText, setBackupInfoText] = useState<string | null>(null);
+  const [resetConfirmText, setResetConfirmText] = useState('');
+  const [resetPassword, setResetPassword] = useState('');
+  const [resettingDb, setResettingDb] = useState(false);
+  const [resetInstruction, setResetInstruction] = useState<{
+    message: string;
+    command: string;
+  } | null>(null);
+
+  const loadCounters = useCallback(async () => {
+    if (!canReadDirectory) return;
+    setLoadingCounters(true);
+    try {
+      const list = await listCounters();
+      setCounters(list);
+    } catch {
+      // Ignore silent read restrictions for restricted roles
+    } finally {
+      setLoadingCounters(false);
+    }
+  }, [canReadDirectory]);
 
   useEffect(() => {
-    setFormData(initialSettings);
-  }, [initialSettings]);
-
-  const { isDirty: isConfigDirty, markSaved: markConfigSaved, resetToInitial: resetConfig } = useFormPristine(initialSettings, formData);
-
-  const [counterPrefix, setCounterPrefix] = useState<'REC' | 'S' | 'VS' | 'TR'>('REC');
-  const [counterSuffix, setCounterSuffix] = useState(new Date().toISOString().slice(0, 7));
-  const [counterStart, setCounterStart] = useState<number>(0);
-  const [isInitializingCounter, setIsInitializingCounter] = useState(false);
-
-  const [passwordForm, setPasswordForm] = useState({
-    currentPassword: '',
-    newPassword: '',
-    confirmPassword: ''
-  });
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isConfigDirty) return;
-    if (userRole === 'OPERATOR' || userRole === 'FISCALIZADOR') {
-      toast.error('No tiene permisos para modificar la configuración.');
-      return;
-    }
-
-    const isConfirmed = await confirm({
-      title: 'Actualizar Configuración del Sistema',
-      message: '¿Está seguro de que desea guardar los cambios en las tarifas y parámetros operativos?\n\nSe procederá a guardar la información ingresada. Verifique los datos antes de continuar.',
-      type: 'confirm',
-      confirmLabel: 'Sí, guardar',
-      cancelLabel: 'Cancelar'
-    });
-
-    if (!isConfirmed) return;
-
-    try {
-      await updateSettings(formData);
-      markConfigSaved(formData);
-      toast.success('✅ La información se guardó correctamente.');
-    } catch {
-      toast.error('❌ No se pudo guardar la información. Verifique los datos e inténtelo nuevamente.');
-    }
-  };
-
-  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const { name, value } = e.target;
-    setFormData(prev => ({ ...prev, [name]: parseFloat(value) || 0 }));
-  };
-
-  const handlePasswordChange = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!user) {
-      toast.error('No se pudo identificar al usuario actual.');
-      return;
-    }
-
-    const currentAdmin = admins.find(a => a.email === user.email);
-    if (!currentAdmin) {
-      toast.error('Usuario no encontrado en la base de datos.');
-      return;
-    }
-
-    let isMatch = false;
-    try {
-      isMatch = bcrypt.compareSync(passwordForm.currentPassword, currentAdmin.password) || currentAdmin.password === passwordForm.currentPassword;
-    } catch {
-      isMatch = currentAdmin.password === passwordForm.currentPassword;
-    }
-
-    if (!isMatch) {
-      toast.error('La contraseña actual es incorrecta.');
-      return;
-    }
-
-    // Validar que la nueva contraseña no sea igual a la contraseña actual
-    const isSamePassword = passwordForm.newPassword === passwordForm.currentPassword || 
-      (currentAdmin.password && (
-        currentAdmin.password === passwordForm.newPassword || 
-        bcrypt.compareSync(passwordForm.newPassword, currentAdmin.password)
-      ));
-
-    if (isSamePassword) {
-      toast.error('❌ La nueva contraseña no puede ser igual a la contraseña actual. Por favor, ingresa una contraseña diferente.');
-      return;
-    }
-
-    if (passwordForm.newPassword !== passwordForm.confirmPassword) {
-      toast.error('Las contraseñas no coinciden.');
-      return;
-    }
-
-    const strength = evaluatePasswordStrength(passwordForm.newPassword);
-    if (strength.score < 4) {
-      toast.error('La contraseña no cumple con todas las políticas de seguridad requeridas. Siga las recomendaciones debajo del campo.');
-      return;
-    }
-
-    const isFirstTimeChange = currentAdmin.mustChangePassword;
-
-    const hashedPassword = bcrypt.hashSync(passwordForm.newPassword, 10);
-    await updateAdmin(currentAdmin.id, { 
-      password: hashedPassword, 
-      rawPasswordToCheck: passwordForm.newPassword,
-      mustChangePassword: false,
-      lastPasswordChangeLog: isFirstTimeChange 
-        ? `Cambio obligatorio de contraseña realizado en primer inicio el ${new Date().toLocaleString()}`
-        : `Cambio voluntario el ${new Date().toLocaleString()}`
-    });
-    
-    if (isFirstTimeChange) {
-      toast.success('Cambio obligatorio de contraseña registrado correctamente en la auditoría.');
-    } else {
-      toast.success('Contraseña actualizada correctamente.');
-    }
-    
-    setPasswordForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
-  };
-
-  const backupInputRef = React.useRef<HTMLInputElement>(null);
-
-  const handleExportBackup = () => {
-    const data = localStorage.getItem('erp_data');
-    if (!data) {
-      toast.error('No hay datos para exportar.');
-      return;
-    }
-    const blob = new Blob([data], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `Backup_Sistema_${new Date().toISOString().slice(0, 10)}.json`;
-    link.click();
-    URL.revokeObjectURL(url);
-    toast.success('Copia de seguridad descargada.');
-  };
-
-  const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const isConfirmed = await confirm({
-      title: 'Restaurar Copia de Seguridad',
-      message: '¿ESTÁS SEGURO? Importar una copia de seguridad sobrescribirá TODOS los datos actuales del sistema en Firestore. Esta acción no se puede deshacer.',
-      type: 'danger',
-      confirmLabel: 'Restaurar',
-      cancelLabel: 'Cancelar'
-    });
-
-    if (!isConfirmed) {
-      if(backupInputRef.current) backupInputRef.current.value = '';
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = async (evt) => {
-      const toastId = toast.loading('Sincronizando base de datos en Firestore...');
-      try {
-        const jsonStr = evt.target?.result as string;
-        const parsedData = JSON.parse(jsonStr); // Validate JSON
-        await seedDatabaseFromBackup(parsedData);
-        toast.success('Base de datos restaurada correctamente en la nube. Recargando...', { id: toastId });
-        setTimeout(() => window.location.reload(), 1500);
-      } catch (error) {
-        toast.error('El archivo de respaldo no es válido o está dañado.', { id: toastId });
-      }
+    const u1 = subscribeGlobalSettings(setSettings);
+    const u2 = subscribeCommittees(setComites);
+    const u3 = canReadDirectory ? subscribeAllClients(setClients) : () => {};
+    const u4 = canReadDirectory ? subscribeSuppliesInfo(setSupplies) : () => {};
+    void loadCounters();
+    return () => {
+      u1();
+      u2();
+      u3();
+      u4();
     };
-    reader.readAsText(file);
+  }, [canReadDirectory, loadCounters]);
+
+  const activeClients = useMemo(
+    () =>
+      clients
+        .filter((c) => c.estado !== 'INACTIVO')
+        .sort((a, b) => getClientDisplayName(a).localeCompare(getClientDisplayName(b))),
+    [clients]
+  );
+
+  const clientsById = useMemo(() => {
+    const map = new Map<string, ClientRecord>();
+    for (const c of clients) map.set(c.id, c);
+    return map;
+  }, [clients]);
+
+  const suppliesByClientId = useMemo(() => {
+    const map = new Map<string, SupplyInfoRecord[]>();
+    for (const s of supplies) {
+      if (s.estado === 'INACTIVO') continue;
+      const list = map.get(s.titularActualId) || [];
+      list.push(s);
+      map.set(s.titularActualId, list);
+    }
+    return map;
+  }, [supplies]);
+
+  const handleRoleClientChange = (
+    setter: React.Dispatch<React.SetStateAction<CommitteeRoleSelection>>,
+    clientId: string
+  ) => {
+    const owned = suppliesByClientId.get(clientId) || [];
+    setter({
+      clientId,
+      supplyCodeExonerado: owned[0]?.codigoSuministro || '',
+    });
   };
 
-  const handleResetDatabase = async () => {
-    const isConfirmed = await confirm({
-      title: '⚠ ¿Vaciar y restablecer toda la base de datos a cero?',
-      message: 'Esta operación es IRREVERSIBLE.\n\nSe eliminarán TODOS los registros del sistema: clientes, lecturas, consumos, recibos, multas, transacciones de caja, reuniones, comités y trabajadores.\n\nSe restablecerá únicamente el usuario administrador inicial (admin@jass.com / admin) para que pueda empezar nuevamente desde cero.\n\n¿Está seguro de continuar?',
-      type: 'danger',
-      confirmLabel: 'Sí, vaciar y empezar de cero',
-      cancelLabel: 'Cancelar'
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !userRole || !isAdmin) return;
+    const ok = await confirm({
+      title: 'Guardar Parámetros Tarifarios',
+      message: '¿Confirmas actualizar las tarifas y parámetros globales en settings/global?',
     });
+    if (!ok) return;
 
-    if (!isConfirmed) return;
-
-    const toastId = toast.loading('Eliminando todos los datos en Firestore...');
+    setSavingSettings(true);
     try {
-      await resetDatabase();
-      toast.success('Base de datos restablecida a cero con éxito. Recargando...', { id: toastId });
-      setTimeout(() => {
-        window.location.reload();
-      }, 1500);
-    } catch (error: any) {
-      toast.error('Error al intentar vaciar la base de datos: ' + (error.message || 'Error desconocido'), { id: toastId });
+      await saveGlobalSettings(settings, {
+        uid: user.uid,
+        role: userRole,
+        email: user.email || undefined,
+      });
+      toast.success('Parámetros globales actualizados.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error al guardar configuración.');
+    } finally {
+      setSavingSettings(false);
     }
   };
 
+  const buildMemberPayload = (sel: CommitteeRoleSelection, fallbackLabel: string) => {
+    const c = clientsById.get(sel.clientId);
+    const nombreCompleto = c ? getClientDisplayName(c) : fallbackLabel;
+    return {
+      clientId: sel.clientId,
+      nombreCompleto,
+      ...(sel.supplyCodeExonerado ? { supplyCodeExonerado: sel.supplyCodeExonerado } : {}),
+    };
+  };
+
+  const handleCreateCommittee = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !userRole || !isAdmin) return;
+
+    if (fechaFin < fechaInicio) {
+      toast.error('La fecha de fin del período no puede ser anterior a la fecha de inicio.');
+      return;
+    }
+
+    if (
+      !presidente.clientId ||
+      !secretario.clientId ||
+      !tesorero.clientId ||
+      !fiscalizador.clientId
+    ) {
+      toast.error(
+        'Debe seleccionar a los titulares reales para Presidente, Secretario, Tesorero y Fiscalizador.'
+      );
+      return;
+    }
+
+    const selectedIds = [
+      presidente.clientId,
+      secretario.clientId,
+      tesorero.clientId,
+      fiscalizador.clientId,
+      ...(vocal.clientId ? [vocal.clientId] : []),
+    ];
+    if (new Set(selectedIds).size !== selectedIds.length) {
+      toast.error('Un mismo titular no puede ocupar dos cargos directivos en el mismo período.');
+      return;
+    }
+
+    setSavingComite(true);
+    try {
+      await createCommittee(
+        {
+          nombrePeriodo: nombrePeriodo.trim(),
+          fechaInicio,
+          fechaFin,
+          activo: true,
+          presidente: buildMemberPayload(presidente, 'Presidente'),
+          secretario: buildMemberPayload(secretario, 'Secretario'),
+          tesorero: buildMemberPayload(tesorero, 'Tesorero'),
+          fiscalizador: buildMemberPayload(fiscalizador, 'Fiscalizador'),
+          ...(vocal.clientId ? { vocal: buildMemberPayload(vocal, 'Vocal') } : {}),
+        },
+        { uid: user.uid, role: userRole, email: user.email || undefined }
+      );
+      toast.success('Período de Comité Directivo registrado sin sobrescribir historial.');
+      setShowCommitteeForm(false);
+      setNombrePeriodo('');
+      setPresidente(EMPTY_ROLE);
+      setSecretario(EMPTY_ROLE);
+      setTesorero(EMPTY_ROLE);
+      setFiscalizador(EMPTY_ROLE);
+      setVocal(EMPTY_ROLE);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error al registrar comité.');
+    } finally {
+      setSavingComite(false);
+    }
+  };
+
+  // 2FA Handlers
+  const handleStart2FASetup = async () => {
+    if (!user?.email) return;
+    const secret = generateBase32Secret(20);
+    const codes = generateBackupCodes(6);
+    const uri = buildOtpAuthUri({
+      email: user.email,
+      secret,
+      issuer: 'MiniHydro PACCHA',
+    });
+    const qrUrl = await generateTotpQrDataUrl(uri);
+    setMfaSecret(secret);
+    setMfaBackupCodes(codes);
+    setMfaQrDataUrl(qrUrl);
+    setMfaVerifyCode('');
+    setMfaSetupOpen(true);
+  };
+
+  const handleConfirm2FA = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !userRole) return;
+    setMfaSubmitting(true);
+    try {
+      await enableOwnMfa({
+        uid: user.uid,
+        role: userRole,
+        email: user.email || undefined,
+        secret: mfaSecret,
+        verificationCode: mfaVerifyCode,
+        backupCodes: mfaBackupCodes,
+      });
+      toast.success('Verificación en dos pasos (2FA TOTP) activada.');
+      setMfaSetupOpen(false);
+      setMfaSecret('');
+      setMfaQrDataUrl('');
+      setMfaBackupCodes([]);
+      setMfaVerifyCode('');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Código de verificación inválido.');
+    } finally {
+      setMfaSubmitting(false);
+    }
+  };
+
+  const handleDisable2FA = async () => {
+    if (!user || !userRole) return;
+    const ok = await confirm({
+      title: 'Desactivar Verificación en Dos Pasos (2FA)',
+      message:
+        '¿Confirmas desactivar el código TOTP para tu cuenta? Recomendamos mantenerlo activo para proteger operaciones financieras.',
+      confirmLabel: 'Desactivar 2FA',
+      danger: true,
+    });
+    if (!ok) return;
+
+    setMfaSubmitting(true);
+    try {
+      await disableOwnMfa({
+        uid: user.uid,
+        role: userRole,
+        email: user.email || undefined,
+      });
+      toast.success('Verificación en dos pasos desactivada.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error al desactivar 2FA.');
+    } finally {
+      setMfaSubmitting(false);
+    }
+  };
+
+  // Counter Init Handler
   const handleInitCounter = async (e: React.FormEvent) => {
     e.preventDefault();
-    setIsInitializingCounter(true);
-    const counterId = counterPrefix === 'REC' ? `${counterPrefix}-${counterSuffix}` : counterPrefix;
-    
-    const isConfirmed = await confirm({
-      title: 'Inicializar Correlativo',
-      message: `¿Está seguro de inicializar el correlativo "${counterId}" con valor de inicio ${counterStart}? Si ya existe, se sobrescribirá.`,
-      type: 'warning',
-      confirmLabel: 'Inicializar'
-    });
-
-    if (!isConfirmed) {
-      setIsInitializingCounter(false);
+    if (!user || !userRole || !isAdmin) return;
+    const numeric = Number(counterInitial);
+    if (Number.isNaN(numeric) || numeric < 0) {
+      toast.error('Ingrese un número inicial entero >= 0.');
       return;
     }
 
+    const ok = await confirm({
+      title: 'Inicializar / Ajustar Contador',
+      message: `¿Confirmas establecer el contador ${counterTipo}-${counterAnio} en ${Math.floor(numeric)}? Nunca puede reducirse por debajo del correlativo actual.`,
+    });
+    if (!ok) return;
+
+    setSavingCounter(true);
     try {
-      await initializeCounter(counterId, counterStart);
-      toast.success(`Contador "${counterId}" inicializado en ${counterStart} correctamente.`);
-    } catch (err: any) {
-      toast.error(err.message || 'Error al inicializar contador.');
+      await initializeCounterAsAdmin({
+        tipo: counterTipo,
+        anio: counterAnio,
+        initialCount: numeric,
+        actor: { uid: user.uid, role: userRole, email: user.email || undefined },
+      });
+      toast.success(`Contador ${counterTipo}-${counterAnio} actualizado.`);
+      await loadCounters();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error al inicializar contador.');
     } finally {
-      setIsInitializingCounter(false);
+      setSavingCounter(false);
     }
   };
 
-  const handleDownloadManual = async (roleType: string) => {
-    setIsCapturing(true);
-    const toastId = toast.loading(`Generando manual de ${roleType}...`);
+  // Manual PDF Handler
+  const handleDownloadManual = async () => {
+    setGeneratingManual(true);
     try {
-      const doc = new jsPDF();
-      let yOffset = 20;
-      
-      // Helper to add page if needed
-      const checkPage = (addedHeight: number) => {
-        if (yOffset + addedHeight > 280) {
-          doc.addPage();
-          yOffset = 20;
-        }
-      };
-      
-      // Header
-      doc.setFillColor(15, 23, 42); // slate-900
-      doc.rect(0, 0, 210, 30, 'F');
-      doc.setTextColor(255, 255, 255);
-      doc.setFontSize(22);
-      doc.text(`Manual de Usuario - Perfil: ${roleType}`, 105, 20, { align: 'center' });
-      
-      // Indice
-      yOffset = 45;
-      doc.setFontSize(16);
-      doc.setTextColor(15, 23, 42);
-      doc.setFont(undefined, 'bold');
-      doc.text('ÍNDICE', 14, yOffset);
-      yOffset += 10;
-      doc.setFontSize(11);
-      doc.setFont(undefined, 'normal');
-      doc.setTextColor(50, 50, 50);
-      const indiceRows = [
-        '1. Descripción General y Permisos',
-        '2. Módulos Habilitados y Accesos Operativos',
-        '3. Guías Paso a Paso de Módulos (con Capturas)',
-        '4. Glosario de Términos',
-        '5. Preguntas Frecuentes (FAQ)'
-      ];
-      indiceRows.forEach((row, i) => {
-        doc.text(row, 18, yOffset + (i * 7));
-      });
-      
-      doc.addPage();
-      yOffset = 20;
-      
-      doc.setFontSize(16);
-      doc.setTextColor(15, 23, 42);
-      doc.setFont(undefined, 'bold');
-      doc.text('1. Descripción General y Permisos:', 14, yOffset);
-      yOffset += 10;
-      
-      doc.setFontSize(11);
-      doc.setFont(undefined, 'normal');
-      doc.setTextColor(50, 50, 50);
-      
-      let description = '';
-      if (roleType === 'ADMIN') {
-        description = 'El Administrador tiene acceso total al sistema. Puede gestionar clientes, ver y procesar cobros, aplicar consumos y multas, configurar tarifas, administrar cuentas de usuario, realizar exportaciones/importaciones (Backups) y visualizar finanzas.';
-      } else if (roleType === 'TESORERO') {
-        description = 'El Tesorero se encarga principalmente de recaudar ingresos. Tiene acceso al cobro de recibos (Consumos y Multas) y puede visualizar el estado de deuda de los clientes. No puede alterar lecturas ni reportar egresos.';
-      } else if (roleType === 'OPERATOR') {
-        description = 'El Operador (Digitador) es responsable del trabajo de campo o digitación. Puede registrar nuevos clientes, actualizar direcciones e ingresar mensualmente las lecturas de los medidores de agua.';
-      } else if (roleType === 'FISCALIZADOR') {
-        description = 'El Fiscalizador realiza tareas de auditoría. Tiene acceso de solo lectura a los movimientos financieros, listado de clientes y consumos, permitiendo monitorear las métricas de la asociación sin alterar datos.';
-      }
-      
-      const descLines = doc.splitTextToSize(description, 180);
-      doc.text(descLines, 14, yOffset);
-      yOffset += (descLines.length * 6) + 10;
-      
-      doc.setFontSize(14);
-      doc.setTextColor(15, 23, 42);
-      doc.text('Módulos Habilitados y Funcionalidades:', 14, yOffset);
-      yOffset += 10;
-      
-      const writeSection = async (title: string, desc: string, steps: string[], mockId: string) => {
-        checkPage(30);
-        
-        doc.setFontSize(14);
-        doc.setFont(undefined, 'bold');
-        doc.setTextColor(30, 64, 175); // blue-800
-        doc.text(`Módulo: ${title}`, 14, yOffset);
-        yOffset += 7;
-        
-        doc.setFontSize(11);
-        doc.setFont(undefined, 'normal');
-        doc.setTextColor(50, 50, 50);
-        const textLines = doc.splitTextToSize(desc, 180);
-        doc.text(textLines, 14, yOffset);
-        yOffset += (textLines.length * 6) + 4;
-        
-        if (steps && steps.length > 0) {
-          checkPage(steps.length * 7 + 10);
-          doc.setFontSize(11);
-          doc.setFont(undefined, 'bold');
-          doc.text('Guía Paso a Paso:', 14, yOffset);
-          yOffset += 6;
-          doc.setFontSize(11);
-          doc.setFont(undefined, 'normal');
-          steps.forEach((step, idx) => {
-            const stepLines = doc.splitTextToSize(`Paso ${idx + 1}: ${step}`, 175);
-            doc.text(stepLines, 18, yOffset);
-            yOffset += (stepLines.length * 5) + 2;
-          });
-          yOffset += 7;
-        }
-        
-        checkPage(75);
-
-        // Capture image from DOM
-        try {
-          const el = document.getElementById(mockId);
-          if (el) {
-            const canvas = await html2canvas(el, { scale: 1.5, useCORS: true, logging: false });
-            const imgData = canvas.toDataURL('image/jpeg', 0.85);
-            
-            // Draw window header
-            doc.setFillColor(226, 232, 240);
-            doc.rect(14, yOffset, 182, 8, 'F');
-            doc.setFillColor(241, 245, 249);
-            doc.circle(20, yOffset + 4, 1.5, 'F');
-            doc.circle(25, yOffset + 4, 1.5, 'F');
-            doc.circle(30, yOffset + 4, 1.5, 'F');
-            
-            doc.addImage(imgData, 'JPEG', 14, yOffset + 8, 182, (canvas.height * 182) / canvas.width);
-            
-            doc.setFontSize(8);
-            doc.setTextColor(148, 163, 184); // slate-400
-            doc.text(`Captura: Sistema ERP - ${title}`, 105, yOffset + 8 + ((canvas.height * 182) / canvas.width) + 5, { align: 'center' });
-            
-            yOffset += ((canvas.height * 182) / canvas.width) + 18;
-          }
-        } catch (captureErr) {
-          console.error("Error capturing "+mockId, captureErr);
-        }
-      };
-
-      if (roleType === 'ADMIN') {
-        await writeSection(
-          'Panel Principal (Dashboard)', 
-          'Proporciona una vista rápida de las métricas principales del sistema: ingresos, egresos, balance total, así como la cantidad de clientes morosos y aquellos con reconexiones pendientes.',
-          ['Visualizar un resumen de las métricas en tarjetas superiores.', 'Revisar la tabla de distribución de clientes por sector y tipo.', 'Ver el gráfico de los ingresos del mes.'],
-          'capture-dashboard'
-        );
-        await writeSection(
-          'Clientes', 
-          'Gestión completa del padrón de pobladores (Socios y Usuarios). Permite administrar datos, cortes de servicio y verificar deudas.',
-          ['Hacer clic en "Nuevo Cliente" para agregar usuarios o socios.', 'En la tabla, buscar mediante código de suministro o nombre.', 'Seleccionar "D" o "M" en los botones de acción para gestionar Deudas o Multas.', 'Editar la información desde el botón Lápiz o activar CORTADO/ACTIVO.'],
-          'capture-clientes'
-        );
-        await writeSection(
-          'Consumos Anuales', 
-          'Módulo para procesar lecturas de medidores mensualmente. Genera masivamente los comprobantes en base al rango de consumo y la tarifa establecida.',
-          ['Elegir el Mes y Año para habilitar la planilla de registro.', 'Ingresar la lectura actual para cada cliente que no cuente con una.', 'Hacer clic en "Generar Recibo" o "Generar Recibos Faltantes" para emitir la deuda.', 'Usar los botones "PAGAR" para liquidar el recibo generado.'],
-          'capture-consumo'
-        );
-        await writeSection(
-          'Reuniones / Asambleas', 
-          'Registra reuniones comunitarias o asambleas para el control de asistencia. Calcula quórum y asigna multas para quienes no justifiquen su inasistencia.',
-          ['Crear una nueva reunión indicando fecha, hora general y hora límite (Fin de Tolerancia).', 'Marcar la asistencia de cada socio mediante los botones Asistió (Verde) o Justificó.', 'Cerrar el padrón y presionar "Asignar Multas" para que los inasistentes adquieran una deuda automática.', 'Imprimir el reporte de citados.'],
-          'capture-reuniones'
-        );
-        await writeSection(
-          'Finanzas', 
-          'Lleva el registro de caja de toda la asociación, consolidando ingresos de multas y consumos. Permite asentar salidas (egresos) monetarias justificadas.',
-          ['Visualizar el listado en tiempo real de transacciones (Cobros y Egresos).', 'Filtrar por tipo (Recibo, Multa, Egreso, Reingreso, Devolución) y mes.', 'Hacer clic en "Generar Detalle de Ingresos PDF" para reportes por operador en fechas elegidas.', 'Ingresar "Nuevo Egreso" con su concepto (p. ej. reparación tuberías) y monto.'],
-          'capture-finanzas'
-        );
-        await writeSection(
-          'Usuarios (Gestión de Roles)', 
-          'Administra los perfiles de acceso. Permite dar de alta a miembros de mesa directiva y/o digitadores.',
-          ['Abrir el módulo Usuarios (ícono de Escudo).', 'Crear un usuario nuevo llenando nombres, DNI, correo temporal (opcional), rol a desempeñar y contraseña.', 'Revocar accesos eliminando o editando cuentas existentes.'],
-          'capture-usuarios'
-        );
-        await writeSection(
-          'Configuración del Sistema', 
-          'Parámetros centrales de tarifas de agua, costos de multa por defecto y exportación de copias de seguridad de los datos.',
-          ['Revisar "Tarifas de Agua"; cambiar el rango, el costo de las cuotas familiares, y cuotas base de agua.', 'En la sección Bases Administrativas configurar Multa de Asamblea (ej. 50 MXN/PEN), Asignación de Socio y Reconexiones de Servicio.', 'Exportar copia de Sistema (JSON) a escritorio como archivo de respaldo diario.', 'Descargar este manual PDF.'],
-          'capture-dashboard'
-        );
-      } else if (roleType === 'TESORERO') {
-        await writeSection(
-          'Panel Principal', 
-          'Brinda lectura rápida del desempeño de las recaudaciones y nivel de deuda de los clientes.',
-          ['Seleccionar Panel Inferior para ver tarjetas informativas.', 'El sistema detalla el número de morosos para realizar notificaciones físicas.'],
-          'capture-dashboard'
-        );
-        await writeSection(
-          'Cobro de Consumos', 
-          'Recaudación por recibos de suministro de agua correspondientes al consumo capturado (mensual).',
-          ['Navegar a Consumos.', 'Seleccionar el Mes activo a liquidar.', 'Hacer clic en el botón verde "PAGAR" al lado del cliente en la lista, lo que transfiere el dinero al sistema contable.', 'Hacer clic en el icono "PDF (Recibo)" para imprimir el comprobante térmico/A4.'],
-          'capture-consumo'
-        );
-        await writeSection(
-          'Cobro de Multas y Asistencia', 
-          'Recaudación por faltas o reuniones de inasistencia, garantizando el control del libro de asambleas.',
-          ['Navegar al apartado Clientes, pulsar en Icono Naranja Escudo (Ver Multas). Alternativamente entrar a padrón.', 'Buscar a un cliente específico, y cobrar las deudas listadas y generadas previamente.', 'El estado cambiará automáticamente a PAGADO.'],
-          'capture-clientes'
-        );
-      } else if (roleType === 'OPERATOR') {
-        await writeSection(
-          'Clientes', 
-          'Registro digital del libro padrón. Actualización de censos y altas de servicios.',
-          ['Entrar a "Clientes" e ingresar "Crear Cliente".', 'Completar Nombres, DNI, Código de suministro asignado, Sexo, Categoría (Socio/Usuario) y Sector.', 'Hacer clic en guardar. Los datos estarán automáticamente en el sistema para la toma de lecturas diarias.'],
-          'capture-clientes'
-        );
-        await writeSection(
-          'Consumos (Lecturas Médicas)', 
-          'Toma de lecturas mensuales del medidor de agua correspondiente a cada cliente.',
-          ['Ir a Consumos y seleccionar el mes activo.', 'Caminar a los domicilios, e identificar por número de suministro y titular.', 'Digitar en "Lectura Actual" los m3 del hidrómetro y apretar "Enter".', 'El sistema mostrará en amarillo cambios anormalmente altos del consumo anterior.'],
-          'capture-consumo'
-        );
-        await writeSection(
-          'Reuniones (Toma de Lista)', 
-          'Apoyo perimetral para registrar asistencia a la hora del evento general.',
-          ['Para facilitar la entrada al local, dar check a Asistió o Falto en la tabla en el módulo Reuniones para la asamblea ACTIVA.', 'Puede buscar en campo de texto con las primeras letras de los apellidos del socio en la puerta.'],
-          'capture-reuniones'
-        );
-      } else if (roleType === 'FISCALIZADOR') {
-        await writeSection(
-          'Panel y Dashboard', 
-          'Vista de métricas operativas del desempeño de Tesoreria y Directiva de Operaciones.',
-          ['Supervisar la recaudación en tiempo real (ingresos vs. egresos).', 'Revisar la alerta de desconexiones pendientes por acumulación.', 'Visualizar evolución mes a mensual en gráficos de barra.'],
-          'capture-dashboard'
-        );
-        await writeSection(
-          'Auditoría y Reportes (Finanzas)', 
-          'Extractos y comprobantes consolidados de cada mes emitidos por el secretario.',
-          ['Navegar a la pestaña "Finanzas".', 'Generar Exportación a "Excel" del flujo de caja, o presionar "Exportar a PDF" para imprimir extracto certificado del registro de actividades.', 'Comparar lecturas y cobros para verificar validez y exactitud de información guardada.'],
-          'capture-finanzas'
-        );
-      }
-      
-      // Glosario
-      doc.addPage();
-      yOffset = 20;
-      doc.setFontSize(16);
-      doc.setTextColor(15, 23, 42);
-      doc.setFont(undefined, 'bold');
-      doc.text('4. Glosario de Términos', 14, yOffset);
-      yOffset += 10;
-      doc.setFontSize(11);
-      
-      const glosario = [
-        { term: 'Suministro', desc: 'Conexión de agua de cada predio. Cada usuario puede tener uno o múltiples.' },
-        { term: 'Socio', desc: 'Participante inscrito en la padrón principal que tiene obligaciones de asistir a reuniones.' },
-        { term: 'Multa por Inasistencia', desc: 'Cargo monetario aplicado automáticamente cuando un socio falta a una reunión.' },
-        { term: 'Lectura', desc: 'Valor numérico (en metros cúbicos) reportado por el medidor en un momento del mes.' },
-        { term: 'Conciliación', desc: 'Verificación de que los ingresos y egresos cuadran con el efectivo físico.' }
-      ];
-      
-      glosario.forEach(item => {
-        if (yOffset > 270) { doc.addPage(); yOffset = 20; }
-        doc.setFont(undefined, 'bold');
-        doc.setTextColor(30, 64, 175);
-        doc.text(item.term, 14, yOffset);
-        yOffset += 5;
-        doc.setFont(undefined, 'normal');
-        doc.setTextColor(50, 50, 50);
-        const splitDesc = doc.splitTextToSize(item.desc, 180);
-        doc.text(splitDesc, 14, yOffset);
-        yOffset += (splitDesc.length * 5) + 5;
-      });
-      
-      // FAQ
-      yOffset += 10;
-      if (yOffset > 250) { doc.addPage(); yOffset = 20; }
-      doc.setFontSize(16);
-      doc.setTextColor(15, 23, 42);
-      doc.setFont(undefined, 'bold');
-      doc.text('5. Preguntas Frecuentes (FAQ)', 14, yOffset);
-      yOffset += 10;
-      doc.setFontSize(11);
-      
-      const faqs = [
-        { q: '¿Cómo restablezco un pago por error?', a: 'Comunícate con el Administrador para que anule la transacción ingresando al panel y emitiendo un contra-movimiento de corrección o anulación directa.' },
-        { q: '¿Qué pasa si me equivoco en una lectura?', a: 'Puedes corregirla en el mes activo editando directamente el número y volviendo a guardar con "Enter".' },
-        { q: '¿Dónde veo el balance mensual?', a: 'Se encuentra en la sección Finanzas o en el Dashboard si cuentas con permisos.' }
-      ];
-      
-      faqs.forEach(faq => {
-        if (yOffset > 270) { doc.addPage(); yOffset = 20; }
-        doc.setFont(undefined, 'bold');
-        doc.setTextColor(15, 23, 42);
-        const qLines = doc.splitTextToSize(`P: ${faq.q}`, 180);
-        doc.text(qLines, 14, yOffset);
-        yOffset += (qLines.length * 5) + 2;
-        
-        doc.setFont(undefined, 'normal');
-        doc.setTextColor(50, 50, 50);
-        const aLines = doc.splitTextToSize(`R: ${faq.a}`, 180);
-        doc.text(aLines, 14, yOffset);
-        yOffset += (aLines.length * 5) + 6;
-      });
-
-      doc.save(`Manual_Paccha_${roleType}.pdf`);
-      toast.success('Manual exportado con éxito.', { id: toastId });
-    } catch (error) {
-      console.error(error);
-      toast.error('Error al generar el manual PDF', { id: toastId });
+      await generateUserManualPDF();
+      toast.success('Manual de Usuario PDF descargado.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'No se pudo generar el manual PDF.');
     } finally {
-      setIsCapturing(false);
+      setGeneratingManual(false);
     }
   };
+
+  // Backup Handlers
+  const handleDownloadBackup = async (format: 'JSON' | 'EXCEL') => {
+    if (!user || !userRole || !isAdmin) return;
+    setDownloadingBackup(format);
+    try {
+      const payload =
+        format === 'JSON'
+          ? await downloadBackupAsJson({
+              uid: user.uid,
+              role: userRole,
+              email: user.email || undefined,
+            })
+          : await downloadBackupAsExcel({
+              uid: user.uid,
+              role: userRole,
+              email: user.email || undefined,
+            });
+      setBackupDownloadedInSession(true);
+      setBackupInfoText(
+        `${format} generado (${payload.metadata.totalDocuments} documentos · ${formatLimaDateTime(payload.metadata.exportedAtLima)})`
+      );
+      toast.success(`Respaldo completo ${format} descargado.`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Error al generar respaldo.');
+    } finally {
+      setDownloadingBackup(null);
+    }
+  };
+
+  // 3-Gate DB Reset Authorization + Local CLI Instruction Handler
+  const handleResetDatabase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !userRole || !isAdmin) return;
+    const ok = await confirm({
+      title: 'Autorizar Reinicio de Base de Datos',
+      message:
+        'Se verificará el respaldo previo, la palabra REINICIAR y tu contraseña actual para registrar la autorización en auditoría y mostrar el comando de ejecución local.',
+      confirmLabel: 'Autorizar y Generar Comando',
+      danger: true,
+    });
+    if (!ok) return;
+
+    setResettingDb(true);
+    setResetInstruction(null);
+    try {
+      const res = await executeVerifiedAdminDatabaseReset({
+        backupDownloadedInSession,
+        confirmationText: resetConfirmText,
+        password: resetPassword,
+        actor: { uid: user.uid, role: userRole, email: user.email || undefined },
+      });
+      setResetInstruction(res);
+      setResetConfirmText('');
+      setResetPassword('');
+      toast.success('Autorización registrada. Ejecuta el script local mostrado abajo.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'No se pudo validar el reinicio.');
+    } finally {
+      setResettingDb(false);
+    }
+  };
+
+  const roleConfigs: {
+    label: string;
+    required: boolean;
+    state: CommitteeRoleSelection;
+    setter: React.Dispatch<React.SetStateAction<CommitteeRoleSelection>>;
+  }[] = [
+    { label: 'Presidente', required: true, state: presidente, setter: setPresidente },
+    { label: 'Secretario', required: true, state: secretario, setter: setSecretario },
+    { label: 'Tesorero', required: true, state: tesorero, setter: setTesorero },
+    { label: 'Fiscalizador', required: true, state: fiscalizador, setter: setFiscalizador },
+    { label: 'Vocal', required: false, state: vocal, setter: setVocal },
+  ];
 
   return (
-    <div className="space-y-6 max-w-4xl mx-auto">
-      <div className="sm:flex sm:items-center sm:justify-between">
+    <div className="space-y-6 max-w-5xl">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h2 className="text-2xl font-bold leading-7 text-slate-100 sm:truncate sm:text-3xl sm:tracking-tight flex items-center">
-            <Settings className="h-8 w-8 mr-3 text-blue-500" />
-            Configuración del Sistema
+          <h2 className="text-2xl font-bold text-slate-100 flex items-center gap-2.5">
+            <Settings className="w-6 h-6 text-[#3B82F6]" />
+            <span>Configuración y Mi Cuenta</span>
           </h2>
-          <p className="mt-1 text-sm text-slate-400">
-            Administre las tarifas, multas y costos operativos generales.
+          <p className="text-sm text-slate-400 mt-1">
+            Credenciales personales, seguridad 2FA, tarifas, contadores, comité directivo y respaldos.
           </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => navigate('/privacidad')}
+            className="gap-1.5"
+          >
+            <MessageCircle className="w-4 h-4 text-emerald-400" />
+            <span>Privacidad (Ley 29733) y WhatsApp</span>
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={generatingManual}
+            onClick={() => void handleDownloadManual()}
+            className="gap-1.5"
+          >
+            <BookOpen className="w-4 h-4 text-blue-400" />
+            <span>{generatingManual ? 'Generando...' : 'Manual de Usuario PDF'}</span>
+          </Button>
         </div>
       </div>
 
-      {!mustChangePassword && (
-        <div className="flex border-b border-slate-700/60 space-x-2 md:space-x-4 mb-2 overflow-x-auto pb-1 scrollbar-none">
-          {userRole === 'ADMIN' && (
-            <button
-              type="button"
-              onClick={() => setConfigTab('operativa')}
-              className={`pb-3 text-xs md:text-sm font-semibold border-b-2 transition-all px-2 whitespace-nowrap ${
-                configTab === 'operativa' 
-                  ? 'border-blue-500 text-blue-400' 
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Configuración Operativa
-            </button>
-          )}
-          {userRole !== 'OPERATOR' && (
-            <button
-              type="button"
-              onClick={() => setConfigTab('comite')}
-              className={`pb-3 text-xs md:text-sm font-semibold border-b-2 transition-all px-2 whitespace-nowrap ${
-                configTab === 'comite' 
-                  ? 'border-blue-500 text-blue-400' 
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Comité Directivo de la Central
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setConfigTab('cuenta')}
-            className={`pb-3 text-xs md:text-sm font-semibold border-b-2 transition-all px-2 whitespace-nowrap ${
-              configTab === 'cuenta' 
-                ? 'border-blue-500 text-blue-400' 
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            Mi Cuenta (Contraseña)
-          </button>
-          <button
-            type="button"
-            onClick={() => setConfigTab('datos_manuales')}
-            className={`pb-3 text-xs md:text-sm font-semibold border-b-2 transition-all px-2 whitespace-nowrap ${
-              configTab === 'datos_manuales' 
-                ? 'border-blue-500 text-blue-400' 
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              {userRole === 'OPERATOR' ? 'Manuales de Usuario' : 'Copias de Respaldo & Manuales'}
-            </button>
+      {/* Perfil Autenticado */}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="p-2 rounded-lg bg-[#3B82F6]/15 border border-[#3B82F6]/30 text-[#3B82F6]">
+              <UserCheck className="w-5 h-5" />
+            </div>
+            <div>
+              <CardTitle>Perfil Autenticado</CardTitle>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Identidad verificada por Firebase Authentication y Custom Claims
+              </p>
+            </div>
           </div>
-        )}
-      
-      {mustChangePassword && (
-        <div className="bg-red-500/10 border border-red-500/50 p-4 rounded-lg">
-          <p className="text-red-400 text-sm font-medium">
-            Por seguridad, debe cambiar su contraseña antes de continuar utilizando el sistema.
-          </p>
-        </div>
-      )}
+          {userRole && <Badge variant="info">{ROLE_LABELS[userRole]}</Badge>}
+        </CardHeader>
 
-      {(!mustChangePassword && configTab === 'operativa' && userRole === 'ADMIN') && (
-        <Card>
-          <CardContent className="p-6">
-            <form onSubmit={handleSubmit} className="space-y-6">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                
-                <div className="bg-slate-800/30 p-4 rounded-xl border border-slate-700/50">
-                <h3 className="text-lg font-medium text-slate-200 mb-4 border-b border-slate-700 pb-2">Tarifas de Consumo (S/ por kWh)</h3>
-                <div className="space-y-4">
-                  <div>
-                    <label className="block text-sm font-medium text-slate-300">Costo para Socios</label>
-                    <div className="mt-1 relative rounded-md shadow-sm">
-                      <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                        <span className="text-slate-500 sm:text-sm">S/</span>
-                      </div>
-                      <input 
-                        type="number" 
-                        name="costoSocio"
-                        step="0.01"
-                        min="0"
-                        value={formData.costoSocio} 
-                        onChange={handleChange} 
-                        className="block w-full pl-8 bg-[#0B0E14] border border-slate-600 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-slate-100" 
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-slate-300">Costo para Demás Clientes (Usuarios)</label>
-                    <div className="mt-1 relative rounded-md shadow-sm">
-                      <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                        <span className="text-slate-500 sm:text-sm">S/</span>
-                      </div>
-                      <input 
-                        type="number" 
-                        name="costoUsuario"
-                        step="0.01"
-                        min="0"
-                        value={formData.costoUsuario} 
-                        onChange={handleChange} 
-                        className="block w-full pl-8 bg-[#0B0E14] border border-slate-600 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-slate-100" 
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-slate-300">Costo para Suministro Trifásico</label>
-                    <div className="mt-1 relative rounded-md shadow-sm">
-                      <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                        <span className="text-slate-500 sm:text-sm">S/</span>
-                      </div>
-                      <input 
-                        type="number" 
-                        name="costoTrifasico"
-                        step="0.01"
-                        min="0"
-                        value={formData.costoTrifasico} 
-                        onChange={handleChange} 
-                        className="block w-full pl-8 bg-[#0B0E14] border border-slate-600 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-slate-100" 
-                      />
-                    </div>
-                    <p className="mt-1 text-xs text-slate-500">Deje en 0 para no aplicar tarifa especial.</p>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-slate-300">Consumo Mínimo (Monto a pagar)</label>
-                    <div className="mt-1 relative rounded-md shadow-sm">
-                      <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                        <span className="text-slate-500 sm:text-sm">S/</span>
-                      </div>
-                      <input 
-                        type="number" 
-                        name="consumoMinimo"
-                        step="0.01"
-                        min="0"
-                        value={formData.consumoMinimo} 
-                        onChange={handleChange} 
-                        className="block w-full pl-8 bg-[#0B0E14] border border-slate-600 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-slate-100" 
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-slate-300">Venta de Nuevo Servicio</label>
-                    <div className="mt-1 relative rounded-md shadow-sm">
-                      <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                        <span className="text-slate-500 sm:text-sm">S/</span>
-                      </div>
-                      <input 
-                        type="number" 
-                        name="ventaNuevoServicio"
-                        step="0.10"
-                        min="0"
-                        value={formData.ventaNuevoServicio} 
-                        onChange={handleChange} 
-                        className="block w-full pl-8 bg-[#0B0E14] border border-slate-600 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-slate-100" 
-                      />
-                    </div>
-                    <p className="mt-1 text-xs text-slate-500">Costo base asociado a la instalación de un nuevo suministro.</p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="bg-slate-800/30 p-4 rounded-xl border border-slate-700/50">
-                <h3 className="text-lg font-medium text-slate-200 mb-4 border-b border-slate-700 pb-2">Multas y Otros Pagos</h3>
-                <div className="space-y-4">
-                  <div>
-                    <label className="block text-sm font-medium text-slate-300">Multa por Inasistencia a Reuniones</label>
-                    <div className="mt-1 relative rounded-md shadow-sm">
-                      <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                        <span className="text-slate-500 sm:text-sm">S/</span>
-                      </div>
-                      <input 
-                        type="number" 
-                        name="multaReunion"
-                        step="1"
-                        min="0"
-                        value={formData.multaReunion} 
-                        onChange={handleChange} 
-                        className="block w-full pl-8 bg-[#0B0E14] border border-slate-600 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-slate-100" 
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-slate-300">Pago por Reconexión</label>
-                    <div className="mt-1 relative rounded-md shadow-sm">
-                      <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                        <span className="text-slate-500 sm:text-sm">S/</span>
-                      </div>
-                      <input 
-                        type="number" 
-                        name="costoReconexion"
-                        step="1"
-                        min="0"
-                        value={formData.costoReconexion} 
-                        onChange={handleChange} 
-                        className="block w-full pl-8 bg-[#0B0E14] border border-slate-600 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-slate-100" 
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-
+        <CardContent className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+            <div className="p-3.5 rounded-lg bg-[#0B0E14] border border-slate-800">
+              <p className="text-xs text-slate-400">Correo electrónico</p>
+              <p className="font-medium text-slate-100 mt-0.5">{user?.email || '—'}</p>
             </div>
-            <div className="flex justify-end items-center space-x-3 pt-4 border-t border-slate-800">
-              {isConfigDirty && (
-                <Button 
-                  type="button" 
-                  variant="cancel"
-                  onClick={() => setFormData(resetConfig())}
-                  className="flex items-center"
-                >
-                  <RotateCcw className="w-4 h-4 mr-2" />
-                  Restablecer Cambios
-                </Button>
-              )}
-              <Button 
-                type="submit" 
-                disabled={!isConfigDirty}
-                className="disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                <Save className="w-4 h-4 mr-2" />
-                Guardar Configuración
-              </Button>
+
+            <div className="p-3.5 rounded-lg bg-[#0B0E14] border border-slate-800">
+              <p className="text-xs text-slate-400">UID Firebase</p>
+              <p className="font-mono text-xs text-slate-200 mt-1 truncate">{user?.uid || '—'}</p>
             </div>
-          </form>
+
+            <div className="p-3.5 rounded-lg bg-[#0B0E14] border border-slate-800">
+              <p className="text-xs text-slate-400">Nombre registrado</p>
+              <p className="font-medium text-slate-100 mt-0.5">
+                {profile ? `${profile.nombres} ${profile.apellidos}`.trim() : '—'}
+              </p>
+            </div>
+
+            <div className="p-3.5 rounded-lg bg-[#0B0E14] border border-slate-800">
+              <p className="text-xs text-slate-400">Estado de contraseña</p>
+              <div className="mt-1">
+                {mustChangePassword ? (
+                  <Badge variant="warning">Requiere actualización</Badge>
+                ) : (
+                  <Badge variant="success">Vigente</Badge>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800">
+            <p className="text-xs text-slate-400">
+              Política vigente: mínimo 10 caracteres, mayúscula, número y símbolo.
+            </p>
+            <Button onClick={() => navigate('/cambiar-contrasena')} className="gap-2">
+              <KeyRound className="w-4 h-4" />
+              <span>Cambiar contraseña</span>
+            </Button>
+          </div>
         </CardContent>
       </Card>
-      )}
 
-      {!mustChangePassword && configTab === 'comite' && (
-        <ComiteDirectivo />
-      )}
+      {/* 2FA TOTP for ADMIN & TESORERO */}
+      {supports2FA && (
+        <Card className="border-slate-800">
+          <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="p-2 rounded-lg bg-[#10B981]/10 border border-[#10B981]/30 text-[#10B981]">
+                <ShieldCheck className="w-5 h-5" />
+              </div>
+              <div>
+                <CardTitle>Verificación en Dos Pasos (2FA TOTP)</CardTitle>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Protección adicional mediante código temporal de 6 dígitos (Google Authenticator / Authy) para Administrador y Tesorero.
+                </p>
+              </div>
+            </div>
+            <Badge variant={profile?.twoFactorEnabled ? 'success' : 'warning'}>
+              {profile?.twoFactorEnabled ? '2FA Activado' : '2FA Desactivado'}
+            </Badge>
+          </CardHeader>
 
-      {(mustChangePassword || configTab === 'cuenta') && (() => {
-        const isSamePassword = Boolean(
-          passwordForm.currentPassword &&
-          passwordForm.newPassword &&
-          passwordForm.newPassword === passwordForm.currentPassword
-        );
-        return (
-          <Card>
-            <CardContent className="p-6">
-              <form onSubmit={handlePasswordChange} className="space-y-6">
-                <h3 className="text-lg font-medium text-slate-200 border-b border-slate-700 pb-2 flex items-center">
-                  <KeyRound className="w-5 h-5 mr-2 text-slate-400" />
-                  {mustChangePassword ? 'Cambio Obligatorio de Contraseña' : 'Cambiar mi Contraseña'}
-                </h3>
-                {mustChangePassword && (
-                  <div className="bg-amber-950/40 border border-amber-800/50 text-amber-300 p-3.5 rounded-lg text-sm flex items-start space-x-2">
-                    <span className="text-amber-400 font-bold text-base leading-none">⚠️</span>
-                    <div>
-                      <strong>Cambio de clave requerido:</strong> Por razones de seguridad, es obligatorio actualizar su contraseña inicial antes de continuar utilizando el sistema.
-                    </div>
-                  </div>
-                )}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                  <div className="md:col-span-2">
-                    <label className="block text-sm font-medium text-slate-300">Contraseña Actual</label>
-                    <div className="mt-1">
-                      <input 
-                        type="password"
-                        required
-                        value={passwordForm.currentPassword}
-                        onChange={(e) => setPasswordForm(prev => ({ ...prev, currentPassword: e.target.value }))}
-                        className="block w-full max-w-md bg-[#0B0E14] border border-slate-600 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-slate-100 placeholder-slate-500" 
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-slate-300">Nueva Contraseña</label>
-                    <div className="mt-1">
-                      <input 
-                        type="password"
-                        required
-                        minLength={8}
-                        value={passwordForm.newPassword}
-                        onChange={(e) => setPasswordForm(prev => ({ ...prev, newPassword: e.target.value }))}
-                        className={`block w-full bg-[#0B0E14] border ${
-                          isSamePassword 
-                            ? 'border-red-500/50 focus:border-red-500 focus:ring-red-500' 
-                            : 'border-slate-600 focus:border-blue-500 focus:ring-blue-500'
-                        } rounded-md shadow-sm py-2 px-3 focus:outline-none sm:text-sm text-slate-100 placeholder-slate-500`}
-                        placeholder="Mínimo 8 caracteres, alfanuméricos y especiales"
-                      />
-                    </div>
-                    {isSamePassword && (
-                      <p className="mt-1.5 text-xs font-semibold text-red-400 flex items-center justify-start bg-red-950/40 p-2.5 rounded border border-red-800/50">
-                        ❌ La nueva contraseña no puede ser igual a la contraseña actual. Por favor, ingresa una contraseña diferente.
-                      </p>
-                    )}
-                    <PasswordStrengthIndicator passwordStr={passwordForm.newPassword} />
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-slate-300">Confirmar Nueva Contraseña</label>
-                    <div className="mt-1">
-                      <input 
-                        type="password"
-                        required
-                        minLength={8}
-                        value={passwordForm.confirmPassword}
-                        onChange={(e) => setPasswordForm(prev => ({ ...prev, confirmPassword: e.target.value }))}
-                        className={`block w-full bg-[#0B0E14] border ${
-                          passwordForm.confirmPassword 
-                            ? (passwordForm.newPassword === passwordForm.confirmPassword && !isSamePassword
-                              ? 'border-emerald-500/50 focus:border-emerald-500 focus:ring-emerald-500' 
-                              : 'border-red-500/50 focus:border-red-500 focus:ring-red-500')
-                            : 'border-slate-600 focus:border-blue-500 focus:ring-blue-500'
-                        } rounded-md shadow-sm py-2 px-3 focus:outline-none sm:text-sm text-slate-100 placeholder-slate-500`}
-                      />
-                    </div>
-                    {passwordForm.confirmPassword !== '' && passwordForm.newPassword !== passwordForm.confirmPassword && (
-                        <p className="mt-1 text-sm font-medium text-red-500 flex items-center justify-start">
-                          ✗ Las contraseñas no coinciden
-                        </p>
-                    )}
-                    {passwordForm.confirmPassword !== '' && passwordForm.newPassword === passwordForm.confirmPassword && !isSamePassword && (
-                        <p className="mt-1 text-sm font-medium text-emerald-500 flex items-center justify-start">
-                          ✓ Las contraseñas coinciden
-                        </p>
-                    )}
-                  </div>
+          <CardContent className="space-y-4">
+            {!mfaSetupOpen ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-[#0B0E14] border border-slate-800">
+                <div className="text-xs text-slate-300 space-y-1 max-w-xl">
+                  <p className="font-semibold text-slate-100">
+                    {profile?.twoFactorEnabled
+                      ? 'Tu cuenta solicita verificación TOTP en cada inicio de sesión.'
+                      : 'Activa 2FA para proteger transacciones financieras y administración del sistema.'}
+                  </p>
+                  {profile?.twoFactorUpdatedAt && (
+                    <p className="text-slate-500">
+                      Última actualización: {formatLimaDateTime(profile.twoFactorUpdatedAt)}
+                    </p>
+                  )}
                 </div>
-                <div className="flex justify-end pt-4 border-t border-slate-800">
-                  <Button 
-                    type="submit" 
-                    className="bg-slate-700 hover:bg-slate-600 text-white border-0 disabled:opacity-50 disabled:cursor-not-allowed"
-                    disabled={
-                      !passwordForm.currentPassword || 
-                      !passwordForm.newPassword || 
-                      !passwordForm.confirmPassword || 
-                      passwordForm.newPassword !== passwordForm.confirmPassword || 
-                      isSamePassword
-                    }
-                  >
-                    Actualizar Contraseña
-                  </Button>
+
+                <div className="flex items-center gap-2">
+                  {profile?.twoFactorEnabled ? (
+                    <Button
+                      type="button"
+                      variant="danger"
+                      size="sm"
+                      disabled={mfaSubmitting}
+                      onClick={() => void handleDisable2FA()}
+                    >
+                      Desactivar 2FA
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="success"
+                      size="sm"
+                      onClick={() => void handleStart2FASetup()}
+                      className="gap-1.5"
+                    >
+                      <QrCode className="w-4 h-4" />
+                      <span>Configurar 2FA (TOTP)</span>
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <form
+                onSubmit={(e) => void handleConfirm2FA(e)}
+                className="p-5 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-4"
+              >
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-start">
+                  <div className="md:col-span-4 flex flex-col items-center p-4 rounded-xl bg-white text-slate-900">
+                    {mfaQrDataUrl ? (
+                      <img src={mfaQrDataUrl} alt="Código QR TOTP 2FA" className="w-44 h-44" />
+                    ) : (
+                      <div className="w-44 h-44 flex items-center justify-center text-xs">
+                        Generando QR...
+                      </div>
+                    )}
+                    <p className="text-[11px] font-semibold mt-2 text-center">
+                      Escanea con Google Authenticator o Authy
+                    </p>
+                  </div>
+
+                  <div className="md:col-span-8 space-y-3 text-xs">
+                    <div>
+                      <p className="text-slate-400 mb-1">Clave secreta manual (Base32):</p>
+                      <code className="block px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 font-mono text-emerald-400 select-all">
+                        {mfaSecret}
+                      </code>
+                    </div>
+
+                    <div>
+                      <p className="text-slate-400 mb-1">
+                        Códigos de respaldo de un solo uso (guárdalos en lugar seguro):
+                      </p>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        {mfaBackupCodes.map((code) => (
+                          <code
+                            key={code}
+                            className="px-2.5 py-1.5 rounded bg-slate-900 border border-slate-800 font-mono text-slate-200 text-center select-all"
+                          >
+                            {code}
+                          </code>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="pt-2">
+                      <label className="block text-slate-300 font-medium mb-1">
+                        Ingresa el código de 6 dígitos generado por tu app para confirmar *
+                      </label>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          pattern="\d{6}"
+                          maxLength={6}
+                          required
+                          value={mfaVerifyCode}
+                          onChange={(e) => setMfaVerifyCode(e.target.value.replace(/\D/g, ''))}
+                          placeholder="000000"
+                          className="w-36 px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-center tracking-widest text-slate-100"
+                        />
+                        <Button type="submit" variant="success" size="sm" disabled={mfaSubmitting}>
+                          {mfaSubmitting ? 'Verificando...' : 'Verificar y Activar 2FA'}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => setMfaSetupOpen(false)}
+                        >
+                          Cancelar
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </form>
-            </CardContent>
-          </Card>
-        );
-      })()}
-
-      {(!mustChangePassword && configTab === 'datos_manuales' && userRole === 'ADMIN') && (
-        <Card>
-          <CardContent className="p-6">
-            <div className="space-y-6">
-              <h3 className="text-lg font-medium text-slate-200 border-b border-slate-700 pb-2 flex items-center">
-                <Database className="w-5 h-5 mr-2 text-slate-400" />
-                Respaldo y Recuperación (Backups)
-              </h3>
-            <p className="text-sm text-slate-400">
-              Crea copias de seguridad de toda la información del sistema (clientes, consumos, multas, configuración). Guárdalas en un lugar seguro.
-            </p>
-            <div className="flex flex-col sm:flex-row space-y-4 sm:space-y-0 sm:space-x-4">
-              <Button type="button" onClick={handleExportBackup} variant="outline" className="text-blue-400 border-blue-500/30 hover:bg-blue-500/10">
-                Descargar Copia de Seguridad
-              </Button>
-              
-              <input 
-                type="file" 
-                ref={backupInputRef} 
-                onChange={handleImportBackup} 
-                className="hidden" 
-                accept=".json" 
-              />
-              <Button type="button" variant="danger" onClick={() => backupInputRef.current?.click()}>
-                Restaurar desde Respaldo
-              </Button>
-            </div>
-            <p className="text-xs text-red-400 mt-2">
-              <strong>Atención:</strong> Restaurar una base de datos sobrescribirá toda la información actual y no se podrá deshacer.
-            </p>
-          </div>
-        </CardContent>
-      </Card>
-      )}
-
-      {(!mustChangePassword && configTab === 'datos_manuales' && userRole === 'ADMIN') && (
-        <Card className="border-red-500/30 bg-red-950/10">
-          <CardContent className="p-6">
-            <div className="space-y-4">
-              <h3 className="text-lg font-bold text-red-400 border-b border-red-500/30 pb-2 flex items-center">
-                <Trash2 className="w-5 h-5 mr-2 text-red-500" />
-                Vaciar y Restablecer Base de Datos (Empezar de Cero)
-              </h3>
-              <p className="text-sm text-slate-300">
-                Elimina permanentemente toda la información de la base de datos (clientes, suministros, consumos, recibos, multas, transacciones, reuniones, trabajadores y comités) para iniciar una nueva instalación completamente limpia.
-              </p>
-              <div>
-                <Button 
-                  type="button" 
-                  variant="danger" 
-                  onClick={handleResetDatabase}
-                  className="bg-red-600 hover:bg-red-700 text-white font-semibold flex items-center gap-2 border border-red-500/50 shadow-lg shadow-red-950/50"
-                >
-                  <Trash2 className="w-4 h-4 text-white" />
-                  Vaciar Base de Datos (Empezar de Cero)
-                </Button>
-              </div>
-              <p className="text-xs text-red-400/90">
-                <strong>Advertencia:</strong> Esta acción no se puede deshacer. Se preservará únicamente el usuario administrador inicial (<code>admin@jass.com</code> / contraseña: <code>admin</code>).
-              </p>
-            </div>
+            )}
           </CardContent>
         </Card>
       )}
 
-      {(!mustChangePassword && configTab === 'datos_manuales' && userRole === 'ADMIN') && (
-        <Card>
-          <CardContent className="p-6">
-            <form onSubmit={handleInitCounter} className="space-y-4">
-              <h3 className="text-lg font-medium text-slate-200 border-b border-slate-700 pb-2 flex items-center">
-                <Settings className="w-5 h-5 mr-2 text-slate-400" />
-                Inicialización Administrativa de Correlativos (Contadores)
-              </h3>
-              <p className="text-xs text-slate-400">
-                Por motivos de seguridad y de integridad histórica, los correlativos secuenciales de recibos y planillas deben inicializarse manualmente para cada período. No se permite la autoinferencia desde la memoria cache.
+      {/* Global Settings */}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="p-2 rounded-lg bg-slate-800 border border-slate-700 text-slate-300">
+              <Shield className="w-5 h-5" />
+            </div>
+            <div>
+              <CardTitle>Parámetros Tarifarios y Operativos (settings/global)</CardTitle>
+              <p className="text-xs text-slate-400 mt-0.5">
+                {isAdmin
+                  ? 'Valores editables por el Administrador'
+                  : 'Vista de solo lectura de tarifas vigentes'}
               </p>
-              
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-300">Tipo de Documento</label>
-                  <select
-                    value={counterPrefix}
-                    onChange={e => setCounterPrefix(e.target.value as any)}
-                    className="mt-1 block w-full rounded-md border border-slate-700 bg-[#0B0E14] py-2 px-3 text-slate-100 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-blue-500 sm:text-sm"
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent>
+          <form onSubmit={(e) => void handleSaveSettings(e)} className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 text-xs">
+              {(
+                [
+                  ['costoSocio', 'Tarifa Socio (S//kWh)', 0.01],
+                  ['costoUsuario', 'Tarifa Usuario (S//kWh)', 0.01],
+                  ['costoTrifasico', 'Recargo Trifásico (S/)', 0.5],
+                  ['consumoMinimo', 'Consumo Mínimo (S/)', 0.5],
+                  ['ventaNuevoServicio', 'Venta Nuevo Servicio (S/)', 1],
+                  ['costoReconexion', 'Costo Reconexión (S/)', 1],
+                  ['multaReunion', 'Multa Reunión (S/)', 1],
+                  ['diasGracia', 'Días de Gracia', 1],
+                  ['mesesParaCorte', 'Meses para Corte', 1],
+                  ['porcentajeMora', 'Mora (%)', 0.5],
+                ] as const
+              ).map(([field, label, step]) => (
+                <div key={field}>
+                  <label className="block text-slate-400 mb-1">{label}</label>
+                  <input
+                    type="number"
+                    step={step}
+                    min="0"
+                    disabled={!isAdmin}
+                    value={settings[field]}
+                    onChange={(e) =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        [field]: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm font-mono text-slate-100 disabled:opacity-60"
+                  />
+                </div>
+              ))}
+            </div>
+
+            {isAdmin && (
+              <div className="flex justify-end pt-2 border-t border-slate-800">
+                <Button type="submit" disabled={savingSettings} className="gap-1.5">
+                  <Save className="w-4 h-4" />
+                  <span>{savingSettings ? 'Guardando...' : 'Guardar Parámetros'}</span>
+                </Button>
+              </div>
+            )}
+          </form>
+        </CardContent>
+      </Card>
+
+      {/* Inicialización y Estado de Contadores */}
+      {canReadDirectory && (
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="p-2 rounded-lg bg-[#3B82F6]/10 border border-[#3B82F6]/30 text-[#3B82F6]">
+                <Hash className="w-5 h-5" />
+              </div>
+              <div>
+                <CardTitle>Inicialización y Estado de Contadores (/counters)</CardTitle>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Correlativos atómicos anuales para Recibos (REC), Suministros (S), Ventas (VS) y Transacciones (TR).
+                </p>
+              </div>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={loadingCounters}
+              onClick={() => void loadCounters()}
+              className="gap-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingCounters ? 'animate-spin' : ''}`} />
+              <span>Actualizar</span>
+            </Button>
+          </CardHeader>
+
+          <CardContent className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {counters.length === 0 ? (
+                <p className="text-xs text-slate-400 col-span-full">
+                  Aún no hay contadores inicializados; se crearán automáticamente en la primera transacción o desde el formulario inferior.
+                </p>
+              ) : (
+                counters.map((c) => (
+                  <div
+                    key={c.id}
+                    className="p-3.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs"
                   >
-                    <option value="REC">Recibo de Consumo (REC-YYYY-MM)</option>
-                    <option value="S">Planilla de Sueldo (S-000000)</option>
-                    <option value="VS">Egreso de Caja (VS-000000)</option>
-                    <option value="TR">Transacción de Ingreso (TR-000000)</option>
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono font-bold text-blue-400">{c.id}</span>
+                      <Badge variant="info">{c.tipo}</Badge>
+                    </div>
+                    <p className="text-xl font-bold font-mono text-slate-100 mt-1 tabular-nums">
+                      #{String(c.currentCount).padStart(4, '0')}
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Actualizado: {formatLimaDateTime(c.actualizadoEn)}
+                    </p>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {isAdmin && (
+              <form
+                onSubmit={(e) => void handleInitCounter(e)}
+                className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end text-xs"
+              >
+                <div>
+                  <label className="block text-slate-400 mb-1">Serie / Tipo</label>
+                  <select
+                    value={counterTipo}
+                    onChange={(e) => setCounterTipo(e.target.value as CounterType)}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                  >
+                    {COUNTER_TYPES.map((ct) => (
+                      <option key={ct.tipo} value={ct.tipo}>
+                        {ct.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
 
-                {counterPrefix === 'REC' && (
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300">Periodo (Mes)</label>
-                    <input
-                      type="month"
-                      value={counterSuffix}
-                      onChange={e => setCounterSuffix(e.target.value)}
-                      className="mt-1 block w-full rounded-md border border-slate-700 bg-[#0B0E14] py-2 px-3 text-slate-100 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-blue-500 sm:text-sm"
-                    />
-                  </div>
-                )}
-
                 <div>
-                  <label className="block text-xs font-medium text-slate-300">Número Inicial (Valor de Inicio)</label>
+                  <label className="block text-slate-400 mb-1">Año</label>
                   <input
                     type="number"
-                    min="0"
-                    value={counterStart}
-                    onChange={e => setCounterStart(parseInt(e.target.value, 10) || 0)}
-                    className="mt-1 block w-full rounded-md border border-slate-700 bg-[#0B0E14] py-2 px-3 text-slate-100 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-blue-500 sm:text-sm"
-                    placeholder="Ej. 1000"
+                    min={2020}
+                    max={2099}
+                    required
+                    value={counterAnio}
+                    onChange={(e) => setCounterAnio(Number(e.target.value))}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">Correlativo Actual / Inicial</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={1}
+                    required
+                    value={counterInitial}
+                    onChange={(e) => setCounterInitial(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+                  />
+                </div>
+
+                <Button type="submit" disabled={savingCounter} className="gap-1.5">
+                  <Save className="w-4 h-4" />
+                  <span>{savingCounter ? 'Guardando...' : 'Inicializar / Ajustar'}</span>
+                </Button>
+              </form>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Comité Directivo & Exoneraciones */}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="p-2 rounded-lg bg-[#10B981]/10 border border-[#10B981]/30 text-[#10B981]">
+              <Users className="w-5 h-5" />
+            </div>
+            <div>
+              <CardTitle>Comités Directivos y Exoneraciones por Período</CardTitle>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Designa Presidente, Secretario, Tesorero, Fiscalizador y Vocal con su suministro exonerado sin sobrescribir períodos históricos.
+              </p>
+            </div>
+          </div>
+          {isAdmin && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setShowCommitteeForm((v) => !v)}
+              className="gap-1.5"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Nuevo Período</span>
+            </Button>
+          )}
+        </CardHeader>
+
+        <CardContent className="space-y-4">
+          {showCommitteeForm && isAdmin && (
+            <form
+              onSubmit={(e) => void handleCreateCommittee(e)}
+              className="p-5 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-4 text-xs"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-slate-400 mb-1">Nombre del Período *</label>
+                  <input
+                    type="text"
+                    required
+                    minLength={3}
+                    maxLength={120}
+                    value={nombrePeriodo}
+                    onChange={(e) => setNombrePeriodo(e.target.value)}
+                    placeholder="Comité Directivo 2026-2027"
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Fecha Inicio *</label>
+                  <input
+                    type="date"
+                    required
+                    value={fechaInicio}
+                    onChange={(e) => setFechaInicio(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Fecha Fin *</label>
+                  <input
+                    type="date"
+                    required
+                    value={fechaFin}
+                    onChange={(e) => setFechaFin(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
                   />
                 </div>
               </div>
 
-              <div className="pt-2">
-                <Button type="submit" disabled={isInitializingCounter} className="bg-emerald-600 hover:bg-emerald-500 text-white">
-                  {isInitializingCounter ? 'Inicializando...' : 'Inicializar Contador en Servidor'}
+              <div className="space-y-2.5 pt-2 border-t border-slate-800">
+                <p className="text-[11px] text-slate-400 font-medium">
+                  Miembros del Comité y Suministro Exonerado Asociado:
+                </p>
+
+                {roleConfigs.map((rc) => {
+                  const clientSupplies = rc.state.clientId
+                    ? suppliesByClientId.get(rc.state.clientId) || []
+                    : [];
+                  const selectableSupplies =
+                    clientSupplies.length > 0
+                      ? clientSupplies
+                      : supplies.filter((s) => s.estado !== 'INACTIVO');
+
+                  return (
+                    <div
+                      key={rc.label}
+                      className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center p-2.5 rounded-lg bg-slate-900/70 border border-slate-800"
+                    >
+                      <div className="sm:col-span-3 font-semibold text-slate-200">
+                        {rc.label} {rc.required ? '*' : '(Opcional)'}
+                      </div>
+
+                      <div className="sm:col-span-5">
+                        <select
+                          required={rc.required}
+                          value={rc.state.clientId}
+                          onChange={(e) => handleRoleClientChange(rc.setter, e.target.value)}
+                          className="w-full px-2.5 py-1.5 bg-[#0B0E14] border border-slate-700 rounded-lg text-xs text-slate-100"
+                        >
+                          <option value="">
+                            {rc.required ? '-- Seleccionar titular --' : '-- Sin Vocal asignado --'}
+                          </option>
+                          {activeClients.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {getClientDisplayName(c)} ({c.dniRuc})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="sm:col-span-4">
+                        <select
+                          value={rc.state.supplyCodeExonerado}
+                          disabled={!rc.state.clientId}
+                          onChange={(e) =>
+                            rc.setter((prev) => ({
+                              ...prev,
+                              supplyCodeExonerado: e.target.value,
+                            }))
+                          }
+                          className="w-full px-2.5 py-1.5 bg-[#0B0E14] border border-slate-700 rounded-lg text-xs font-mono text-slate-100 disabled:opacity-50"
+                        >
+                          <option value="">-- Sin suministro exonerado --</option>
+                          {selectableSupplies.map((s) => (
+                            <option key={s.codigoSuministro} value={s.codigoSuministro}>
+                              {s.codigoSuministro} ({s.fase})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setShowCommitteeForm(false)}
+                >
+                  Cancelar
+                </Button>
+                <Button type="submit" size="sm" disabled={savingComite}>
+                  {savingComite ? 'Guardando...' : 'Registrar Período'}
+                </Button>
+              </div>
+            </form>
+          )}
+
+          {comites.length === 0 ? (
+            <p className="text-sm text-slate-400">No hay períodos de comité registrados aún.</p>
+          ) : (
+            <div className="space-y-3">
+              {comites.map((c) => {
+                const members = [
+                  { cargo: 'Presidente', data: c.presidente },
+                  { cargo: 'Secretario', data: c.secretario },
+                  { cargo: 'Tesorero', data: c.tesorero },
+                  { cargo: 'Fiscalizador', data: c.fiscalizador },
+                  ...(c.vocal ? [{ cargo: 'Vocal', data: c.vocal }] : []),
+                ];
+
+                return (
+                  <div
+                    key={c.id}
+                    className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="text-sm font-semibold text-slate-100">{c.nombrePeriodo}</p>
+                        <p className="text-slate-400 font-mono mt-0.5">
+                          Vigencia: {c.fechaInicio} → {c.fechaFin}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Badge variant={c.activo ? 'success' : 'default'}>
+                          {c.activo ? 'Activo' : 'Histórico / Inactivo'}
+                        </Badge>
+                        {isAdmin && user && userRole && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              void toggleCommitteeActive(c.id, !c.activo, {
+                                uid: user.uid,
+                                role: userRole,
+                                email: user.email || undefined,
+                              })
+                            }
+                          >
+                            {c.activo ? 'Desactivar' : 'Activar'}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 pt-2 border-t border-slate-800/80">
+                      {members.map((m) => (
+                        <div
+                          key={m.cargo}
+                          className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800"
+                        >
+                          <p className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                            {m.cargo}
+                          </p>
+                          <p className="text-slate-100 font-medium mt-0.5 truncate">
+                            {m.data.nombreCompleto}
+                          </p>
+                          <p className="text-[11px] font-mono text-emerald-400 mt-0.5">
+                            {m.data.supplyCodeExonerado
+                              ? `Exonerado: ${m.data.supplyCodeExonerado}`
+                              : 'Sin exoneración'}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Respaldo y Reinicio de Base de Datos (ADMIN ONLY) */}
+      {isAdmin && (
+        <Card className="border-red-500/20">
+          <CardHeader className="flex flex-row items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-400">
+                <Database className="w-5 h-5" />
+              </div>
+              <div>
+                <CardTitle>Respaldo Completo y Reinicio de Base de Datos (Solo ADMIN)</CardTitle>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Exporta toda la base Firestore en JSON o Excel multi-hoja. Para programar exportaciones automáticas en la nube, revisa el README.md.
+                </p>
+              </div>
+            </div>
+          </CardHeader>
+
+          <CardContent className="space-y-5">
+            <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs space-y-1">
+                <p className="font-semibold text-slate-100">
+                  1. Descargar Respaldo Completo del Sistema
+                </p>
+                <p className="text-slate-400">
+                  Incluye clientes, suministros, medidores, consumos, transacciones, reuniones, multas, trabajadores, sueldos, comités, cierres, resúmenes, contadores y auditoría.
+                </p>
+                {backupInfoText && (
+                  <p className="text-emerald-400 font-medium flex items-center gap-1.5 pt-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>{backupInfoText}</span>
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={downloadingBackup !== null}
+                  onClick={() => void handleDownloadBackup('JSON')}
+                  className="gap-1.5"
+                >
+                  <FileJson className="w-4 h-4 text-blue-400" />
+                  <span>{downloadingBackup === 'JSON' ? 'Generando...' : 'Respaldo JSON'}</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={downloadingBackup !== null}
+                  onClick={() => void handleDownloadBackup('EXCEL')}
+                  className="gap-1.5"
+                >
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
+                  <span>{downloadingBackup === 'EXCEL' ? 'Generando...' : 'Respaldo Excel'}</span>
+                </Button>
+              </div>
+            </div>
+
+            {/* 3-Gate Database Reset */}
+            <form
+              onSubmit={(e) => void handleResetDatabase(e)}
+              className="p-5 rounded-xl bg-red-950/20 border border-red-500/30 space-y-4 text-xs"
+            >
+              <div className="flex items-start gap-2.5 text-red-200">
+                <AlertTriangle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold text-sm text-red-300">
+                    2. Zona Crítica: Reinicio de Base de Datos vía Script Local (3 Compuertas)
+                  </p>
+                  <p className="text-red-200/80 mt-0.5">
+                    Por seguridad, el navegador nunca borra colecciones directamente. Completa las 3 compuertas (respaldo descargado, escribir{' '}
+                    <code className="font-mono font-bold text-white">REINICIAR</code> y tu contraseña ADMIN) para auditar la solicitud y habilitar las instrucciones de ejecución del script Node Admin SDK:
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+                <div className="p-3 rounded-lg bg-[#0B0E14] border border-slate-800 flex items-center gap-2">
+                  {backupDownloadedInSession ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  ) : (
+                    <Download className="w-4 h-4 text-amber-400 shrink-0" />
+                  )}
+                  <span
+                    className={
+                      backupDownloadedInSession ? 'text-emerald-300 font-medium' : 'text-amber-300'
+                    }
+                  >
+                    {backupDownloadedInSession
+                      ? 'Compuerta 1 OK: Respaldo descargado'
+                      : 'Compuerta 1: Descarga un respaldo arriba'}
+                  </span>
+                </div>
+
+                <div>
+                  <label className="block text-slate-300 mb-1">
+                    Compuerta 2: Escribe REINICIAR *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={resetConfirmText}
+                    onChange={(e) => setResetConfirmText(e.target.value)}
+                    placeholder="REINICIAR"
+                    className="w-full px-3 py-2 bg-[#0B0E14] border border-red-500/40 rounded-lg text-sm font-mono text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-300 mb-1 flex items-center gap-1">
+                    <Lock className="w-3 h-3" />
+                    <span>Compuerta 3: Contraseña ADMIN *</span>
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={resetPassword}
+                    onChange={(e) => setResetPassword(e.target.value)}
+                    placeholder="Contraseña actual"
+                    className="w-full px-3 py-2 bg-[#0B0E14] border border-red-500/40 rounded-lg text-sm text-slate-100"
+                  />
+                </div>
+              </div>
+
+              {resetInstruction && (
+                <div className="p-4 rounded-lg bg-[#0B0E14] border border-emerald-500/40 space-y-2">
+                  <p className="text-emerald-300 font-semibold">{resetInstruction.message}</p>
+                  <p className="text-slate-400">
+                    Ejecuta estos comandos localmente en tu terminal con tu archivo JSON de cuenta de servicio:
+                  </p>
+                  <pre className="p-3 rounded-lg bg-slate-900 border border-slate-700 text-emerald-300 font-mono text-[11px] overflow-x-auto select-all">
+{`export GOOGLE_APPLICATION_CREDENTIALS=/ruta/tu-service-account.json
+${resetInstruction.command}`}
+                  </pre>
+                </div>
+              )}
+
+              <div className="flex justify-end">
+                <Button
+                  type="submit"
+                  variant="danger"
+                  size="sm"
+                  disabled={
+                    resettingDb ||
+                    !backupDownloadedInSession ||
+                    resetConfirmText.trim() !== 'REINICIAR' ||
+                    !resetPassword
+                  }
+                  className="gap-1.5"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>
+                    {resettingDb ? 'Verificando...' : 'Instrucciones para Reiniciar Base de Datos'}
+                  </span>
                 </Button>
               </div>
             </form>
           </CardContent>
         </Card>
-      )}
-
-      {(!mustChangePassword && configTab === 'datos_manuales') && (
-      <Card>
-        <CardContent className="p-6">
-          <div className="space-y-6">
-            <h3 className="text-lg font-medium text-slate-200 border-b border-slate-700 pb-2 flex items-center">
-              <BookOpen className="w-5 h-5 mr-2 text-slate-400" />
-              Manuales de Usuario y Capacitación
-            </h3>
-            <p className="text-sm text-slate-400">
-              {userRole === 'OPERATOR' 
-                ? 'Descargue el manual detallado de uso correspondiente a su perfil de operador.'
-                : 'Descargue los manuales detallados de uso del sistema según el rol del usuario, incluye descripciones de módulos e imágenes de referencia.'}
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
-              {userRole !== 'OPERATOR' && (
-                <>
-                  <Button type="button" onClick={() => handleDownloadManual('ADMIN')} variant="outline" className="text-slate-300 border-slate-700 hover:bg-slate-800 flex justify-center">
-                    <Download className="w-4 h-4 mr-2" /> Manual Admin
-                  </Button>
-                  <Button type="button" onClick={() => handleDownloadManual('TESORERO')} variant="outline" className="text-slate-300 border-slate-700 hover:bg-slate-800 flex justify-center">
-                    <Download className="w-4 h-4 mr-2" /> Manual Tesorero
-                  </Button>
-                </>
-              )}
-              <Button type="button" onClick={() => handleDownloadManual('OPERATOR')} variant="outline" className="text-slate-300 border-slate-700 hover:bg-slate-800 flex justify-center border-blue-500/30 text-blue-300 hover:text-white">
-                <Download className="w-4 h-4 mr-2 text-blue-400" /> Manual Operador
-              </Button>
-              {userRole !== 'OPERATOR' && (
-                <Button type="button" onClick={() => handleDownloadManual('FISCALIZADOR')} variant="outline" className="text-slate-300 border-slate-700 hover:bg-slate-800 flex justify-center">
-                  <Download className="w-4 h-4 mr-2" /> Manual Fiscalizador
-                </Button>
-              )}
-            </div>
-          </div>
-        </CardContent>
-      </Card>
       )}
     </div>
   );

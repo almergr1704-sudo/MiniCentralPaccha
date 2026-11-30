@@ -1,1822 +1,955 @@
-import React, { useState, useRef, useMemo, useEffect } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Plus, Search, User, Filter, Upload, Download, FileWarning, AlertCircle, FileText, X, PlusCircle } from 'lucide-react';
-import { useAppContext } from '../store/AppContext';
-import { Button, Card, CardContent, Badge, Pagination, ImportSummaryModal } from '../components/ui';
-import { useConfirm } from '../components/ui/ConfirmDialog';
-import { Client, ClientType } from '../store/types';
-import { normalizeSearchText, normalizeSupplyCode, genericCompare, scoreClientSuppliesMatch } from '../lib/utils';
-import * as XLSX from 'xlsx';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
+import {
+  AlertTriangle,
+  ArrowRightLeft,
+  Award,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Edit3,
+  Eye,
+  EyeOff,
+  FileSpreadsheet,
+  FileText,
+  Gauge,
+  History,
+  Plus,
+  Power,
+  Search,
+  Users,
+} from 'lucide-react';
 import { toast } from 'react-hot-toast';
-import { generateGeneralPaymentReceiptPDF } from '../lib/receipts';
-import { ClientFormFields } from '../components/ClientFormFields';
+import { useAuth } from '../contexts/AuthContext';
+import { isReadOnlyRole } from '../config/permissions';
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  useConfirm,
+} from '../components/ui';
 import { NuevaVentaModal } from '../components/NuevaVentaModal';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
-import { format } from 'date-fns';
-import { useFormPristine } from '../hooks/useFormPristine';
+import {
+  ClientEditModal,
+  ClientsExcelImportModal,
+  MeterReplaceModal,
+  SupplyHistoryModal,
+  TransferSupplyModal,
+} from '../components/clients/ClientModals';
+import {
+  ClientRecord,
+  convertSupplyToSocio,
+  fetchClientsCursorPage,
+  formatStructuredAddress,
+  getClientDisplayName,
+  MedidorRecord,
+  reactivateCutSupply,
+  subscribeAllClients,
+  subscribeMedidores,
+  subscribeSuppliesInfo,
+  SupplyInfoRecord,
+} from '../services/clientsService';
+import { appendAuditLog } from '../services/auditService';
+import { DEFAULT_GLOBAL_SETTINGS, subscribeGlobalSettings } from '../services/settingsService';
+import { exportRowsToExcel, exportTableToPdf, maskDocumentNumber } from '../lib/exportUtils';
+import { formatCurrency, normalizeSearchText } from '../lib/utils';
+import { GlobalSettings } from '../schemas';
+
+const PAGE_SIZE = 25;
+
+interface DirectoryRow {
+  key: string;
+  client: ClientRecord;
+  supply: SupplyInfoRecord | null;
+  meter: MedidorRecord | null;
+  duplicateReasons: string[];
+}
 
 export default function Clientes() {
-  const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const { user, userRole } = useAuth();
   const { confirm } = useConfirm();
-  const { clients, addClient, updateClient, transferSupply, markSupplyAsSocio, suppliesInfo, settings, consumptions, fines, addTransaction, userRole, meetings } = useAppContext();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const readOnly = isReadOnlyRole(userRole);
 
-  const [isNuevaVentaOpen, setIsNuevaVentaOpen] = useState(false);
+  // Real-time reference collections + cursor page
+  const [allClients, setAllClients] = useState<ClientRecord[]>([]);
+  const [cursorPageClients, setCursorPageClients] = useState<ClientRecord[]>([]);
+  const [cursorStack, setCursorStack] = useState<(QueryDocumentSnapshot<DocumentData> | null)[]>([null]);
+  const [pageIndex, setPageIndex] = useState(0);
+  const [lastDoc, setLastDoc] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasMoreCursor, setHasMoreCursor] = useState(false);
+
+  const [supplies, setSupplies] = useState<SupplyInfoRecord[]>([]);
+  const [medidores, setMedidores] = useState<MedidorRecord[]>([]);
+  const [settings, setSettings] = useState<GlobalSettings>(DEFAULT_GLOBAL_SETTINGS);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Filters
+  const [searchTerm, setSearchTerm] = useState('');
+  const [filterTipoPersona, setFilterTipoPersona] = useState<'TODOS' | 'PERSONA' | 'EMPRESA'>('TODOS');
+  const [filterTipoServicio, setFilterTipoServicio] = useState<'TODOS' | 'SOCIO' | 'USUARIO'>('TODOS');
+  const [filterFase, setFilterFase] = useState<'TODOS' | 'MONOFASICO' | 'TRIFASICO'>('TODOS');
+  const [filterEstado, setFilterEstado] = useState<'TODOS' | 'ACTIVO' | 'PRE_CORTE' | 'CORTADO' | 'INACTIVO'>('TODOS');
+  const [onlyDuplicates, setOnlyDuplicates] = useState(false);
+
+  // Masked DNI reveal map
+  const [revealedClientIds, setRevealedClientIds] = useState<Record<string, boolean>>({});
+
+  // Modals
+  const [nuevaVentaOpen, setNuevaVentaOpen] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [editingRow, setEditingRow] = useState<DirectoryRow | null>(null);
+  const [transferRow, setTransferRow] = useState<DirectoryRow | null>(null);
+  const [meterRow, setMeterRow] = useState<DirectoryRow | null>(null);
+  const [historyRow, setHistoryRow] = useState<DirectoryRow | null>(null);
+
+  // Filtered pagination index when combined filters are active
+  const [filteredPage, setFilteredPage] = useState(1);
 
   useEffect(() => {
-    if (searchParams.get('nuevaVenta') === 'true' || searchParams.get('nuevaVenta') === '1') {
-      setIsNuevaVentaOpen(true);
-      const newParams = new URLSearchParams(searchParams);
-      newParams.delete('nuevaVenta');
-      setSearchParams(newParams, { replace: true });
+    if (searchParams.get('nuevaVenta') === 'true' && !readOnly) {
+      setNuevaVentaOpen(true);
     }
-  }, [searchParams, setSearchParams]);
+  }, [searchParams, readOnly]);
 
-  // Summary modal state for bulk operations
-  const [importSummary, setImportSummary] = useState<{
-    isOpen: boolean;
-    totalRecords: number;
-    successCount: number;
-    errorCount: number;
-    skippedCount: number;
-    errors: Array<{ row?: number | string; identifier?: string; supply?: string; message: string; type?: 'error' | 'skipped' | 'duplicate' }>;
-  }>({
-    isOpen: false,
-    totalRecords: 0,
-    successCount: 0,
-    errorCount: 0,
-    skippedCount: 0,
-    errors: []
-  });
-  const [searchSupplyCode, setSearchSupplyCode] = useState('');
-  const [searchDniRuc, setSearchDniRuc] = useState('');
-  const [searchName, setSearchName] = useState('');
-  const [personTypeFilter, setPersonTypeFilter] = useState<'TODOS' | 'PERSONA' | 'EMPRESA'>('TODOS');
-  const [socioTypeFilter, setSocioTypeFilter] = useState<'TODOS' | 'SOCIO' | 'USUARIO'>('TODOS');
-  const [serviceTypeFilter, setServiceTypeFilter] = useState<'TODOS' | 'MONOFASICO' | 'TRIFASICO'>('TODOS');
-  const [statusFilter, setStatusFilter] = useState<'TODOS' | 'ACTIVO' | 'INACTIVO' | 'CORTADO'>('TODOS');
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
-  const [transferState, setTransferState] = useState<{ 
-    client: Client | null; 
-    supplyCode: string; 
-    toClientId: string;
-    mode: 'EXISTING' | 'NEW';
-    newClientData: Omit<Client, 'id' | 'fechaRegistro'>;
-    monto: number;
-    observacion: string;
-  }>({ 
-    client: null, 
-    supplyCode: '', 
-    toClientId: '', 
-    mode: 'EXISTING',
-    newClientData: { 
-      nombres: '', apellidos: '', tipoPersona: 'PERSONA', dni: '', direccion: '', 
-      numeroDireccion: '', referenciaDireccion: '', telefono: '', correo: '', 
-      codigoSuministro: '', suministros: [], tipo: 'USUARIO', estado: 'ACTIVO' 
+  const loadCursorPage = useCallback(
+    async (cursor: QueryDocumentSnapshot<DocumentData> | null, targetPageIndex: number) => {
+      try {
+        const res = await fetchClientsCursorPage({ pageSize: PAGE_SIZE, cursor });
+        setCursorPageClients(res.items);
+        setLastDoc(res.lastDoc);
+        setHasMoreCursor(res.hasMore);
+        setPageIndex(targetPageIndex);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Error al paginar clientes.');
+      }
     },
-    monto: 0,
-    observacion: ''
-  });
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
-  // Form state
-  const [suministrosStr, setSuministrosStr] = useState('');
-  const [apellidoPaterno, setApellidoPaterno] = useState('');
-  const [apellidoMaterno, setApellidoMaterno] = useState('');
-  const initialFormState: Omit<Client, 'id' | 'fechaRegistro'> = {
-    nombres: '',
-    apellidos: '',
-    tipoPersona: 'PERSONA',
-    dni: '',
-    direccion: '',
-    numeroDireccion: '',
-    referenciaDireccion: '',
-    telefono: '',
-    correo: '',
-    codigoSuministro: '',
-    suministros: [],
-    numeroMedidor: '',
-    tipo: 'USUARIO',
-    estado: 'ACTIVO',
-    tipoVia: '',
-    nombreVia: '',
-    sector: ''
-  };
-  const [formData, setFormData] = useState<Omit<Client, 'id' | 'fechaRegistro'>>(initialFormState);
-
-  const currentClientModalState = useMemo(() => ({
-    formData,
-    apellidoPaterno,
-    apellidoMaterno,
-    suministrosStr
-  }), [formData, apellidoPaterno, apellidoMaterno, suministrosStr]);
-
-  const initialClientModalState = useMemo(() => {
-    if (editingId && clients) {
-      const c = clients.find(item => item.id === editingId);
-      if (c) {
-        const aps = c.apellidos || c.nombre?.split(' ').slice(1).join(' ') || '';
-        const parts = aps.split(' ');
-        return {
-          formData: {
-            nombres: c.nombres || c.nombre?.split(' ')[0] || '',
-            apellidos: aps,
-            tipoPersona: c.tipoPersona || 'PERSONA',
-            dni: c.dni || '',
-            direccion: c.direccion || '',
-            numeroDireccion: c.numeroDireccion || '',
-            referenciaDireccion: c.referenciaDireccion || '',
-            telefono: c.telefono || '',
-            correo: c.correo || '',
-            codigoSuministro: c.codigoSuministro || '',
-            suministros: c.suministros || [],
-            numeroMedidor: c.numeroMedidor || '',
-            tipo: c.tipo || 'USUARIO',
-            estado: c.estado || 'ACTIVO',
-            tipoVia: c.tipoVia || '',
-            nombreVia: c.nombreVia || (c.tipoVia ? '' : c.direccion) || '',
-            sector: c.sector || ''
-          },
-          apellidoPaterno: parts[0] || '',
-          apellidoMaterno: parts.slice(1).join(' ') || '',
-          suministrosStr: (c.suministros || [c.codigoSuministro]).join(', ')
-        };
-      }
-    }
-    return {
-      formData: initialFormState,
-      apellidoPaterno: '',
-      apellidoMaterno: '',
-      suministrosStr: ''
-    };
-  }, [editingId, clients]);
-
-  const { isDirty: isClientModalDirty } = useFormPristine(initialClientModalState, currentClientModalState);
-
-  const openEditModal = (client: Client) => {
-    setEditingId(client.id);
-    const aps = client.apellidos || client.nombre?.split(' ').slice(1).join(' ') || '';
-    const parts = aps.split(' ');
-    setApellidoPaterno(parts[0] || '');
-    setApellidoMaterno(parts.slice(1).join(' ') || '');
-    
-    setFormData({
-      nombres: client.nombres || client.nombre?.split(' ')[0] || '',
-      apellidos: aps,
-      tipoPersona: client.tipoPersona || 'PERSONA',
-      dni: client.dni || '',
-      direccion: client.direccion || '',
-      numeroDireccion: client.numeroDireccion || '',
-      referenciaDireccion: client.referenciaDireccion || '',
-      telefono: client.telefono || '',
-      correo: client.correo || '',
-      codigoSuministro: client.codigoSuministro || '',
-      suministros: client.suministros || [],
-      numeroMedidor: client.numeroMedidor || '',
-      tipo: client.tipo || 'USUARIO',
-      estado: client.estado || 'ACTIVO',
-      tipoVia: client.tipoVia || '',
-      nombreVia: client.nombreVia || (client.tipoVia ? '' : client.direccion) || '',
-      sector: client.sector || ''
-    });
-    setSuministrosStr((client.suministros || [client.codigoSuministro]).join(', '));
-    setIsModalOpen(true);
-  };
-
-  const handleAutoGenerateSuministro = () => {
-    let maxNum = 0;
-    clients.forEach(c => {
-      const codes = [c.codigoSuministro, ...(c.suministros || [])].filter(Boolean) as string[];
-      codes.forEach(code => {
-        let numStr = code;
-        if (code.toUpperCase().startsWith('SUM-')) {
-          numStr = code.substring(4);
-        }
-        const num = parseInt(numStr, 10);
-        if (!isNaN(num) && num > maxNum) {
-          maxNum = num;
-        }
-      });
-    });
-    const nextCodeStr = String(maxNum + 1).padStart(4, '0');
-    setSuministrosStr(nextCodeStr);
-    toast.success(`Código de suministro generado: SUM-${nextCodeStr}`);
-  };
-
-  const openCreateModal = () => {
-    setEditingId(null);
-    setApellidoPaterno('');
-    setApellidoMaterno('');
-    setFormData(initialFormState);
-    
-    // Auto-generate the next correlative supply code taking reference from the last registered one
-    let maxNum = 0;
-    clients.forEach(c => {
-      const codes = [c.codigoSuministro, ...(c.suministros || [])].filter(Boolean) as string[];
-      codes.forEach(code => {
-        let numStr = code;
-        if (code.toUpperCase().startsWith('SUM-')) {
-          numStr = code.substring(4);
-        }
-        const num = parseInt(numStr, 10);
-        if (!isNaN(num) && num > maxNum) {
-          maxNum = num;
-        }
-      });
-    });
-    const nextNumStr = String(maxNum + 1).padStart(4, '0');
-    setSuministrosStr(nextNumStr);
-    setIsModalOpen(true);
-  };
-
-  const [sortField, setSortField] = useState<string>('nombre');
-  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
-
-  const filteredClients = useMemo(() => {
-    return clients.filter(c => {
-      // 1. Search Supply Code
-      if (searchSupplyCode) {
-        const score = scoreClientSuppliesMatch(c.codigoSuministro, c.suministros, searchSupplyCode);
-        if (score === 0) return false;
-      }
-
-      // 2. Search DNI/RUC
-      if (searchDniRuc) {
-        const normSearch = normalizeSearchText(searchDniRuc);
-        const dni = normalizeSearchText(c.dni || '');
-        if (!dni.includes(normSearch)) return false;
-      }
-
-      // 3. Search Name
-      if (searchName) {
-        const normSearch = normalizeSearchText(searchName);
-        const rawFullName = c.nombre ? c.nombre : `${c.nombres || ''} ${c.apellidos || ''}`;
-        const fullName = normalizeSearchText(rawFullName);
-        if (!fullName.includes(normSearch)) return false;
-      }
-
-      // 4. Tipo de Cliente (Persona/Empresa)
-      if (personTypeFilter !== 'TODOS') {
-        const computedPersonType = c.tipoPersona || 'PERSONA';
-        if (computedPersonType !== personTypeFilter) return false;
-      }
-
-      // 5. Tipo de Socio
-      if (socioTypeFilter !== 'TODOS') {
-        const isClientSocio = (c.suministros?.length ? c.suministros : [c.codigoSuministro]).some(sup => {
-           return suppliesInfo?.find(s => s.codigo === sup)?.isSocio ?? (c.tipo === 'SOCIO');
-        }) || c.tipo === 'SOCIO';
-        const computedSocioType = isClientSocio ? 'SOCIO' : 'USUARIO';
-        if (computedSocioType !== socioTypeFilter) return false;
-      }
-
-      // 6. Tipo de Servicio (Monofásico/Trifásico)
-      if (serviceTypeFilter !== 'TODOS') {
-        const computedServiceType = c.faseSuministro || 'MONOFASICO';
-        if (computedServiceType !== serviceTypeFilter) return false;
-      }
-
-      // 7. Estado del Servicio
-      if (statusFilter !== 'TODOS') {
-        const computedStatus = c.estado || 'ACTIVO';
-        if (computedStatus !== statusFilter) return false;
-      }
-
-      return true;
-    });
-  }, [clients, suppliesInfo, searchSupplyCode, searchDniRuc, searchName, personTypeFilter, socioTypeFilter, serviceTypeFilter, statusFilter]);
-
-  const sortedClients = useMemo(() => {
-    return [...filteredClients].sort((a, b) => {
-      if (searchSupplyCode) {
-        const scoreA = scoreClientSuppliesMatch(a.codigoSuministro, a.suministros, searchSupplyCode);
-        const scoreB = scoreClientSuppliesMatch(b.codigoSuministro, b.suministros, searchSupplyCode);
-        if (scoreA !== scoreB) {
-          return scoreB - scoreA;
-        }
-      }
-
-      if (sortField === 'nombre') {
-        const nameA = a.nombre ? a.nombre : `${a.nombres || ''} ${a.apellidos || ''}`.trim();
-        const nameB = b.nombre ? b.nombre : `${b.nombres || ''} ${b.apellidos || ''}`.trim();
-        return genericCompare({ ...a, fullName: nameA }, { ...b, fullName: nameB }, 'fullName', sortDirection);
-      }
-      if (sortField === 'asisPercent') {
-        const isSocioA = (a.suministros?.length ? a.suministros : [a.codigoSuministro]).some(sup => {
-          return suppliesInfo?.find(s => s.codigo === sup)?.isSocio ?? (a.tipo === 'SOCIO');
-        }) || a.tipo === 'SOCIO';
-        const isSocioB = (b.suministros?.length ? b.suministros : [b.codigoSuministro]).some(sup => {
-          return suppliesInfo?.find(s => s.codigo === sup)?.isSocio ?? (b.tipo === 'SOCIO');
-        }) || b.tipo === 'SOCIO';
-        const asisPercentA = isSocioA ? (() => {
-          const asambleas = meetings.filter(m => m.tipo === 'ASAMBLEA' && m.estado === 'FINALIZADA');
-          const asambleasAsistidas = asambleas.filter(m => m.asistencia[a.id] === 'ASISTIO' || m.asistencia[a.id] === 'JUSTIFICO');
-          return asambleas.length > 0 ? (asambleasAsistidas.length / asambleas.length) * 100 : 100;
-        })() : 0;
-        const asisPercentB = isSocioB ? (() => {
-          const asambleas = meetings.filter(m => m.tipo === 'ASAMBLEA' && m.estado === 'FINALIZADA');
-          const asambleasAsistidas = asambleas.filter(m => m.asistencia[b.id] === 'ASISTIO' || m.asistencia[b.id] === 'JUSTIFICO');
-          return asambleas.length > 0 ? (asambleasAsistidas.length / asambleas.length) * 100 : 100;
-        })() : 0;
-        return genericCompare({ ...a, asisPercent: asisPercentA }, { ...b, asisPercent: asisPercentB }, 'asisPercent', sortDirection);
-      }
-      return genericCompare(a, b, sortField, sortDirection);
-    });
-  }, [filteredClients, sortField, sortDirection, suppliesInfo, meetings, searchSupplyCode]);
-
-  const [currentPage, setCurrentPage] = useState(1);
-  const [itemsPerPage, setItemsPerPage] = useState(20);
-  const totalPages = Math.ceil(sortedClients.length / itemsPerPage);
-  
-  const currentClients = sortedClients.slice(
-    (currentPage - 1) * itemsPerPage,
-    currentPage * itemsPerPage
+    []
   );
 
-  const handleSort = (field: string) => {
-    if (sortField === field) {
-      setSortDirection(prev => prev === 'asc' ? 'desc' : 'asc');
-    } else {
-      setSortField(field);
-      setSortDirection('asc');
-    }
-  };
-
-  const renderSortIndicator = (field: string) => {
-    if (sortField !== field) return null;
-    return sortDirection === 'asc' ? ' ▲' : ' ▼';
-  };
-
-  const isAnyFilterActive = searchSupplyCode || searchDniRuc || searchName || personTypeFilter !== 'TODOS' || socioTypeFilter !== 'TODOS' || serviceTypeFilter !== 'TODOS' || statusFilter !== 'TODOS';
-
-  const clearClientFilters = () => {
-    setSearchSupplyCode('');
-    setSearchDniRuc('');
-    setSearchName('');
-    setPersonTypeFilter('TODOS');
-    setSocioTypeFilter('TODOS');
-    setServiceTypeFilter('TODOS');
-    setStatusFilter('TODOS');
-    setCurrentPage(1);
-    setSortDirection('asc');
-  };
-
-  // Reset sorting to ascending and first page if search/filter changes
   useEffect(() => {
-    setCurrentPage(1);
-    setSortDirection('asc');
-  }, [searchSupplyCode, searchDniRuc, searchName, personTypeFilter, socioTypeFilter, serviceTypeFilter, statusFilter]);
+    setLoading(true);
+    setError(null);
 
-  const handleExportClientsPDF = () => {
-    const toastId = toast.loading('Generando PDF de clientes...');
-    try {
-      const doc = new jsPDF('l', 'mm', 'a4');
-      
-      doc.setFontSize(18);
-      doc.setTextColor(15, 23, 42);
-      doc.text('Reporte de Clientes - Filtros Avanzados', 14, 20);
-      
-      doc.setFontSize(10);
-      doc.setTextColor(100, 116, 139);
-      const nowStr = format(new Date(), 'dd/MM/yyyy HH:mm');
-      doc.text(`Generado el: ${nowStr}`, 14, 26);
-      
-      const filtersApplied = [
-        `Suministro: ${searchSupplyCode || 'Todos'}`,
-        `DNI/RUC: ${searchDniRuc || 'Todos'}`,
-        `Nombre: ${searchName || 'Todos'}`,
-        `Socio: ${socioTypeFilter}`,
-        `Persona: ${personTypeFilter}`,
-        `Servicio: ${serviceTypeFilter}`,
-        `Estado: ${statusFilter}`
-      ].join(' | ');
-      doc.text(`Filtros aplicados: ${filtersApplied}`, 14, 31);
-      
-      const tableHeaders = [
-        ['Código Suministro', 'Nombre del Cliente', 'DNI/RUC', 'Dirección', 'Tipo Cliente', 'Tipo Socio', 'Servicio', 'Estado', 'Fecha Reg.']
-      ];
-      
-      const tableRows = filteredClients.map(c => {
-        const rawFullName = c.nombre ? c.nombre : `${c.apellidos || ''}, ${c.nombres || ''}`;
-        const cleanSuministros = [c.codigoSuministro, ...(c.suministros || [])].filter(Boolean).join(', ');
-        
-        const isClientSocio = (c.suministros?.length ? c.suministros : [c.codigoSuministro]).some(sup => {
-           return suppliesInfo?.find(s => s.codigo === sup)?.isSocio ?? (c.tipo === 'SOCIO');
-        }) || c.tipo === 'SOCIO';
-        
-        const regDate = c.fechaRegistro ? format(new Date(c.fechaRegistro), 'dd/MM/yyyy') : 'N/A';
-        
-        return [
-          cleanSuministros || 'N/A',
-          rawFullName,
-          c.dni || 'N/A',
-          `${c.direccion || ''} ${c.numeroDireccion || ''}`.trim() || 'N/A',
-          c.tipoPersona === 'EMPRESA' ? 'Empresa' : 'Persona Natural',
-          isClientSocio ? 'Socio' : 'Usuario',
-          c.faseSuministro || 'MONOFASICO',
-          c.estado || 'ACTIVO',
-          regDate
-        ];
-      });
-      
-      autoTable(doc, {
-        startY: 36,
-        head: tableHeaders,
-        body: tableRows,
-        theme: 'striped',
-        headStyles: {
-          fillColor: [15, 23, 42],
-          textColor: [255, 255, 255],
-          fontSize: 9,
-          fontStyle: 'bold'
-        },
-        bodyStyles: {
-          fontSize: 8,
-          textColor: [51, 65, 85]
-        },
-        alternateRowStyles: {
-          fillColor: [248, 250, 252]
-        },
-        margin: { top: 35, left: 14, right: 14 }
-      });
-      
-      doc.save(`Reporte_Clientes_${format(new Date(), 'yyyyMMdd_HHmmss')}.pdf`);
-      toast.success('Reporte de clientes en PDF descargado.', { id: toastId });
-    } catch (error) {
-      console.error('Error generating PDF:', error);
-      toast.error('Error al generar PDF de clientes.', { id: toastId });
-    }
-  };
-
-  const handleExportClientsExcel = () => {
-    try {
-      const excelRows = filteredClients.map(c => {
-        const rawFullName = c.nombre ? c.nombre : `${c.apellidos || ''}, ${c.nombres || ''}`;
-        const cleanSuministros = [c.codigoSuministro, ...(c.suministros || [])].filter(Boolean).join(', ');
-        
-        const isClientSocio = (c.suministros?.length ? c.suministros : [c.codigoSuministro]).some(sup => {
-           return suppliesInfo?.find(s => s.codigo === sup)?.isSocio ?? (c.tipo === 'SOCIO');
-        }) || c.tipo === 'SOCIO';
-        
-        const regDate = c.fechaRegistro ? format(new Date(c.fechaRegistro), 'dd/MM/yyyy') : 'N/A';
-        
-        return {
-          'Cod. Suministro': cleanSuministros || 'N/A',
-          'Nombre / Razón Social': rawFullName,
-          'DNI / RUC': c.dni || 'N/A',
-          'Dirección': `${c.direccion || ''} ${c.numeroDireccion || ''}`.trim() || 'N/A',
-          'Referencia Dirección': c.referenciaDireccion || '',
-          'Teléfono': c.telefono || '',
-          'Correo': c.correo || '',
-          'Tipo Cliente': c.tipoPersona === 'EMPRESA' ? 'Empresa' : 'Persona Natural',
-          'Tipo Socio': isClientSocio ? 'Socio' : 'Usuario',
-          'Tipo de Servicio': c.faseSuministro || 'MONOFASICO',
-          'Estado': c.estado || 'ACTIVO',
-          'Fecha Registro': regDate
-        };
-      });
-      
-      const wb = XLSX.utils.book_new();
-      const ws = XLSX.utils.json_to_sheet(excelRows);
-      
-      const maxLens = Object.keys(excelRows[0] || {}).reduce((acc, key) => {
-        acc[key] = key.length;
-        return acc;
-      }, {} as Record<string, number>);
-      
-      excelRows.forEach(row => {
-        Object.keys(row).forEach(key => {
-          const val = String((row as any)[key] || '');
-          if (val.length > maxLens[key]) {
-            maxLens[key] = val.length;
-          }
-        });
-      });
-      
-      ws['!cols'] = Object.keys(maxLens).map(key => ({
-        wch: Math.min(Math.max(maxLens[key] + 3, 10), 40)
-      }));
-      
-      XLSX.utils.book_append_sheet(wb, ws, "Clientes Filtrados");
-      XLSX.writeFile(wb, `Reporte_Clientes_${format(new Date(), 'yyyyMMdd_HHmmss')}.xlsx`);
-      toast.success('Reporte de clientes en Excel descargado.');
-    } catch (error) {
-      console.error('Error generating Excel:', error);
-      toast.error('Error al generar Excel de clientes.');
-    }
-  };
-
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const saveConfirmed = await confirm({
-      title: 'Guardar Cliente',
-      message: '¿Está seguro de guardar este registro?',
-      type: 'confirm',
-      confirmLabel: 'Guardar'
-    });
-    if (!saveConfirmed) return;
-
-    if (editingId && formData.estado === 'ACTIVO') {
-      const client = clients.find(c => c.id === editingId);
-      if (client && client.estado === 'CORTADO') {
-        const pendingDebtsCount = consumptions.filter(c => c.clientId === editingId && c.estadoPago === 'PENDIENTE').length;
-        const pendingFinesCount = (fines || []).filter(f => f.clientId === editingId && f.estadoPago === 'PENDIENTE').length;
-        
-        if (pendingDebtsCount > 0 || pendingFinesCount > 0) {
-          toast.error('El cliente no puede ser reactivado porque tiene recibos de consumo o multas pendientes.');
-          return;
-        }
-
-        if (settings?.costoReconexion > 0) {
-          const confirmReconexion = await confirm({
-            title: 'Reactivación de Servicio',
-            message: `Para reactivar el servicio se requiere el pago de reconexión (S/ ${settings.costoReconexion.toFixed(2)}).\n\n¿El cliente ya realizó este pago?\nAl confirmar, se registrará el ingreso automáticamente y el estado cambiará a ACTIVO.`,
-            type: 'info',
-            confirmLabel: 'Sí, registrar pago',
-            cancelLabel: 'No'
-          });
-          if (!confirmReconexion) {
-            return;
-          }
-
-          await addTransaction({
-            tipo: 'INGRESO',
-            categoria: 'RECONEXION',
-            monto: settings.costoReconexion,
-            descripcion: 'Cobro y pago por reconexión de servicio',
-            clientId: editingId,
-            codigoSuministro: client?.codigoSuministro || (client?.suministros && client.suministros.length > 0 ? client.suministros[0] : undefined)
-          });
-        }
+    const unsubClients = subscribeAllClients(
+      (list) => {
+        setAllClients(list);
+        setLoading(false);
+      },
+      (err) => {
+        setError(err.message);
+        setLoading(false);
       }
-    }
+    );
 
-    const suministrosArray = suministrosStr.split(',').map(s => normalizeSupplyCode(s)).filter(s => s);
-    
-    const viaCombined = `${formData.tipoVia || ''} ${formData.nombreVia || ''}`.trim();
-    const constructedDireccion = `${viaCombined}${formData.numeroDireccion ? ` N° ${formData.numeroDireccion}` : ''}${formData.sector ? ` - ${formData.sector}` : ''}`;
+    const unsubSupplies = subscribeSuppliesInfo(
+      (list) => setSupplies(list),
+      (err) => setError(err.message)
+    );
 
-    const clientData = {
-      ...formData,
-      direccion: constructedDireccion,
-      apellidos: `${apellidoPaterno} ${apellidoMaterno}`.trim(),
-      suministros: suministrosArray,
-      codigoSuministro: suministrosArray[0] || normalizeSupplyCode(formData.codigoSuministro)
+    const unsubMedidores = subscribeMedidores(
+      (list) => setMedidores(list),
+      (err) => setError(err.message)
+    );
+
+    const unsubSettings = subscribeGlobalSettings((s) => setSettings(s));
+
+    void loadCursorPage(null, 0);
+
+    return () => {
+      unsubClients();
+      unsubSupplies();
+      unsubMedidores();
+      unsubSettings();
     };
+  }, [loadCursorPage]);
 
-    const actionTitle = editingId ? 'Confirmar Modificación' : 'Confirmar Registro';
-    const actionMsg = editingId 
-      ? `¿Está seguro de guardar las modificaciones realizadas al cliente "${formData.nombres} ${apellidoPaterno}"?`
-      : `¿Está seguro de registrar al nuevo cliente "${formData.nombres} ${apellidoPaterno}" (${formData.dni || 'Sin documento'})?`;
+  const hasActiveFilters = Boolean(
+    searchTerm.trim() ||
+      filterTipoPersona !== 'TODOS' ||
+      filterTipoServicio !== 'TODOS' ||
+      filterFase !== 'TODOS' ||
+      filterEstado !== 'TODOS' ||
+      onlyDuplicates
+  );
 
-    const isConfirmed = await confirm({
-      title: actionTitle,
-      message: actionMsg,
-      type: 'confirm',
-      confirmLabel: editingId ? 'Sí, guardar cambios' : 'Sí, registrar',
-      cancelLabel: 'Cancelar'
-    });
+  useEffect(() => {
+    setFilteredPage(1);
+  }, [
+    searchTerm,
+    filterTipoPersona,
+    filterTipoServicio,
+    filterFase,
+    filterEstado,
+    onlyDuplicates,
+  ]);
 
-    if (!isConfirmed) return;
-
-    try {
-      if (editingId) {
-        await updateClient(editingId, clientData);
-      } else {
-        await addClient(clientData);
-      }
-      closeModal();
-      toast.success(editingId ? 'Cliente actualizado con éxito.' : 'Cliente registrado con éxito.');
-    } catch (error: any) {
-      toast.error(error.message || 'Error al guardar el cliente.');
+  // Duplicate detection maps across entire dataset
+  const duplicateAnalysis = useMemo(() => {
+    const dniCounts = new Map<string, number>();
+    for (const c of allClients) {
+      const key = c.dniRuc.trim();
+      dniCounts.set(key, (dniCounts.get(key) ?? 0) + 1);
     }
-  };
 
-  const closeModal = () => {
-    setIsModalOpen(false);
-    setEditingId(null);
-    setSuministrosStr('');
-    setApellidoPaterno('');
-    setApellidoMaterno('');
-    setFormData(initialFormState);
-  };
+    const meterIdCounts = new Map<string, number>();
+    for (const s of supplies) {
+      if (s.medidorActualId) {
+        meterIdCounts.set(s.medidorActualId, (meterIdCounts.get(s.medidorActualId) ?? 0) + 1);
+      }
+    }
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const meterNumCounts = new Map<string, number>();
+    for (const m of medidores) {
+      const key = m.numero.trim().toUpperCase();
+      meterNumCounts.set(key, (meterNumCounts.get(key) ?? 0) + 1);
+    }
 
-    const reader = new FileReader();
-    reader.onload = async (evt) => {
-      try {
-        const bstr = evt.target?.result;
-        const wb = XLSX.read(bstr, { type: 'binary' });
-        const wsname = wb.SheetNames[0];
-        const ws = wb.Sheets[wsname];
-        const data = XLSX.utils.sheet_to_json(ws) as any[];
-        
-        if (!data || data.length === 0) {
-          toast.error('El archivo Excel no contiene registros o el formato es incorrecto.');
-          if (fileInputRef.current) fileInputRef.current.value = '';
-          return;
-        }
+    return { dniCounts, meterIdCounts, meterNumCounts };
+  }, [allClients, supplies, medidores]);
 
-        // 1. Confirm dialog before bulk operation
-        const confirmed = await confirm({
-          title: 'Confirmar Carga Masiva de Clientes',
-          message: `¿Está seguro de que desea realizar la importación masiva?\n\nEsta operación procesará ${data.length} registro(s) del archivo "${file.name}". Verifique que la información sea correcta antes de continuar.`,
-          type: 'warning',
-          confirmLabel: 'Sí, continuar con la carga',
-          cancelLabel: 'Cancelar'
-        });
+  const meterById = useMemo(() => {
+    const map = new Map<string, MedidorRecord>();
+    for (const m of medidores) {
+      map.set(m.id, m);
+    }
+    return map;
+  }, [medidores]);
 
-        if (!confirmed) {
-          if (fileInputRef.current) fileInputRef.current.value = '';
-          return;
-        }
+  const suppliesByClientId = useMemo(() => {
+    const map = new Map<string, SupplyInfoRecord[]>();
+    for (const s of supplies) {
+      const list = map.get(s.titularActualId) ?? [];
+      list.push(s);
+      map.set(s.titularActualId, list);
+    }
+    return map;
+  }, [supplies]);
 
-        let processed = 0;
-        let errorsCount = 0;
-        let skippedCount = 0;
-        const errorList: Array<{ row?: number | string; identifier?: string; supply?: string; message: string; type?: 'error' | 'skipped' | 'duplicate' }> = [];
+  const buildDirectoryRows = useCallback(
+    (sourceClients: ClientRecord[]): DirectoryRow[] => {
+      const rows: DirectoryRow[] = [];
+      for (const client of sourceClients) {
+        const clientSupplies = suppliesByClientId.get(client.id) ?? [];
+        const dniDup = (duplicateAnalysis.dniCounts.get(client.dniRuc.trim()) ?? 0) > 1;
 
-        const usedSupplyNumbers = new Set<number>();
-
-        // Collect existing supply numbers
-        clients.forEach(c => {
-          const codes = [c.codigoSuministro, ...(c.suministros || [])].filter(Boolean) as string[];
-          codes.forEach(code => {
-            let numStr = code;
-            if (code.toUpperCase().startsWith('SUM-')) {
-              numStr = code.substring(4);
-            }
-            const num = parseInt(numStr, 10);
-            if (!isNaN(num) && num > 0) {
-              usedSupplyNumbers.add(num);
-            }
+        if (clientSupplies.length === 0) {
+          const duplicateReasons: string[] = [];
+          if (dniDup) duplicateReasons.push(`DNI/RUC duplicado (${client.dniRuc})`);
+          rows.push({
+            key: client.id,
+            client,
+            supply: null,
+            meter: null,
+            duplicateReasons,
           });
-        });
-
-        // Pre-scan incoming rows for supply codes
-        data.forEach(row => {
-          const sStr = (row.Suministro || row.suministro || row.Suministros || '').toString().trim();
-          if (sStr) {
-            const arr = sStr.split(',').map((s: string) => normalizeSupplyCode(s)).filter(Boolean);
-            arr.forEach((code: string) => {
-              let numStr = code;
-              if (code.toUpperCase().startsWith('SUM-')) {
-                numStr = code.substring(4);
-              }
-              const num = parseInt(numStr, 10);
-              if (!isNaN(num) && num > 0) {
-                usedSupplyNumbers.add(num);
-              }
-            });
-          }
-        });
-
-        const getNextAvailableSupplyCode = (): string => {
-          let candidate = 1;
-          while (usedSupplyNumbers.has(candidate)) {
-            candidate++;
-          }
-          usedSupplyNumbers.add(candidate);
-          return `SUM-${String(candidate).padStart(4, '0')}`;
-        };
-        
-        for (let i = 0; i < data.length; i++) {
-          const row = data[i];
-          const rowNum = i + 2; // header is row 1 in excel
-
-          const nombres = (row.Nombres || row.nombres || row.Nombre || row.nombre || '').toString().trim();
-          
-          let apellidos = '';
-          if (row['Apellido Paterno'] || row['Apellido Materno'] || row.apellidoPaterno || row.apellidoMaterno) {
-            const apPaterno = row['Apellido Paterno'] || row.apellidoPaterno || '';
-            const apMaterno = row['Apellido Materno'] || row.apellidoMaterno || '';
-            apellidos = `${apPaterno} ${apMaterno}`.trim();
-          } else {
-            apellidos = (row.Apellidos || row.apellidos || row.Apellido || row.apellido || '').toString().trim();
-          }
-          
-          const dni = (row['DNI/RUC'] || row.DNI || row.dni || row.RUC || row.ruc || row.Documento || '').toString().trim();
-          const tipoPersonaRaw = (row['Tipo Persona'] || row.tipoPersona || row.TipoPersona || '').toString().toUpperCase();
-          const tipoPersona = tipoPersonaRaw === 'EMPRESA' ? 'EMPRESA' : 'PERSONA';
-          const tipo = (row.Tipo || row.tipo || 'USUARIO').toString().toUpperCase() === 'SOCIO' ? 'SOCIO' as const : 'USUARIO' as const;
-          const suministroStr = (row.Suministro || row.suministro || row.Suministros || '').toString().trim();
-          const numeroMedidor = (row.Medidor || row.medidor || row['Numero de Medidor'] || row['Número de Medidor'] || row.numeroMedidor || '').toString().trim();
-          
-          const tipoVia = (row['Tipo Via'] || row['Tipo Vía'] || row.tipoVia || '').toString().trim();
-          const nombreVia = (row['Nombre Via'] || row['Nombre de Via'] || row['Nombre de Vía'] || row.nombreVia || '').toString().trim();
-          const sector = (row.Sector || row.sector || '').toString().trim();
-          const numeroDireccion = (row.Numero || row.numero || row.NumeroDireccion || '').toString().trim();
-          const referenciaDireccion = (row.Referencia || row.referencia || row.ReferenciaDireccion || '').toString().trim();
-
-          let direccion = (row.Direccion || row.direccion || '').toString().trim();
-          if (!direccion && (tipoVia || nombreVia)) {
-            const viaCombined = `${tipoVia} ${nombreVia}`.trim();
-            direccion = `${viaCombined}${numeroDireccion ? ` N° ${numeroDireccion}` : ''}${sector ? ` - ${sector}` : ''}`;
-          }
-
-          const faseRaw = (row['Fase Suministro'] || row.Fase || row['Tipo de Servicio'] || row.faseSuministro || 'MONOFASICO').toString().toUpperCase();
-          const faseSuministro = (faseRaw.includes('TRIFASICO') || faseRaw === 'TRIFASICO') ? 'TRIFASICO' as const : 'MONOFASICO' as const;
-          
-          const fullName = `${nombres} ${apellidos}`.trim() || 'Sin Nombre';
-
-          if (!nombres && !apellidos && !dni) {
-            skippedCount++;
-            errorList.push({
-              row: rowNum,
-              identifier: 'Fila Vacía / Incompleta',
-              message: 'No contiene nombres, apellidos ni documento DNI/RUC.',
-              type: 'skipped'
-            });
-            continue;
-          }
-
-          let suministrosArray = suministroStr.split(',').map((s: string) => normalizeSupplyCode(s)).filter((s: string) => s);
-          
-          if (suministrosArray.length === 0) {
-            const autoCode = getNextAvailableSupplyCode();
-            suministrosArray = [autoCode];
-          }
-
-          try {
-            await addClient({
-              nombres,
-              apellidos,
-              tipoPersona,
-              dni,
-              tipo,
-              estado: 'ACTIVO',
-              direccion,
-              numeroDireccion,
-              referenciaDireccion,
-              telefono: (row.Telefono || row.telefono || '').toString().trim(),
-              correo: (row.Correo || row.correo || row.Email || row.email || '').toString().trim(),
-              codigoSuministro: suministrosArray[0] || '',
-              suministros: suministrosArray,
-              numeroMedidor: numeroMedidor || undefined,
-              faseSuministro,
-              tipoVia,
-              nombreVia,
-              sector
-            });
-            processed++;
-          } catch (err: any) {
-            const errMsg = err.message || 'Error al guardar el cliente.';
-            if (errMsg.toLowerCase().includes('registrado') || errMsg.toLowerCase().includes('existe')) {
-              skippedCount++;
-              errorList.push({
-                row: rowNum,
-                identifier: `${fullName} (DNI ${dni || 'N/A'})`,
-                supply: suministrosArray.join(', '),
-                message: errMsg,
-                type: 'duplicate'
-              });
-            } else {
-              errorsCount++;
-              errorList.push({
-                row: rowNum,
-                identifier: `${fullName} (DNI ${dni || 'N/A'})`,
-                supply: suministrosArray.join(', '),
-                message: errMsg,
-                type: 'error'
-              });
-            }
-          }
-        }
-        
-        // Present single summary popup
-        setImportSummary({
-          isOpen: true,
-          totalRecords: data.length,
-          successCount: processed,
-          errorCount: errorsCount,
-          skippedCount,
-          errors: errorList
-        });
-
-        if (processed > 0) {
-          toast.success(`Carga masiva finalizada: ${processed} registro(s) procesados correctamente.`);
         } else {
-          toast.error('La carga masiva finalizó sin ningún registro procesado. Consulte el reporte.');
+          for (const supply of clientSupplies) {
+            const meter = supply.medidorActualId
+              ? meterById.get(supply.medidorActualId) ?? null
+              : null;
+            const duplicateReasons: string[] = [];
+            if (dniDup) duplicateReasons.push(`DNI/RUC duplicado (${client.dniRuc})`);
+            if (
+              supply.medidorActualId &&
+              (duplicateAnalysis.meterIdCounts.get(supply.medidorActualId) ?? 0) > 1
+            ) {
+              duplicateReasons.push('Medidor asignado a múltiples suministros');
+            }
+            if (meter && (duplicateAnalysis.meterNumCounts.get(meter.numero.trim().toUpperCase()) ?? 0) > 1) {
+              duplicateReasons.push(`N° Medidor duplicado (${meter.numero})`);
+            }
+            rows.push({
+              key: `${client.id}_${supply.codigoSuministro}`,
+              client,
+              supply,
+              meter,
+              duplicateReasons,
+            });
+          }
         }
-      } catch (err) {
-        console.error(err);
-        toast.error('Hubo un error importando el archivo.');
-      } finally {
-        if (fileInputRef.current) fileInputRef.current.value = '';
       }
-    };
-    reader.readAsBinaryString(file);
+      return rows;
+    },
+    [suppliesByClientId, duplicateAnalysis, meterById]
+  );
+
+  // Full rows for filter/duplicate count & export
+  const allRows = useMemo(() => buildDirectoryRows(allClients), [buildDirectoryRows, allClients]);
+  const totalDuplicatesCount = useMemo(
+    () => allRows.filter((r) => r.duplicateReasons.length > 0).length,
+    [allRows]
+  );
+
+  const filteredRows = useMemo(() => {
+    const q = normalizeSearchText(searchTerm);
+    return allRows.filter((row) => {
+      if (filterTipoPersona !== 'TODOS' && row.client.tipoPersona !== filterTipoPersona) return false;
+      const effectiveTipo = row.supply ? (row.supply.isSocio ? 'SOCIO' : 'USUARIO') : row.client.tipo;
+      if (filterTipoServicio !== 'TODOS' && effectiveTipo !== filterTipoServicio) return false;
+      if (filterFase !== 'TODOS' && row.supply?.faseSuministro !== filterFase) return false;
+      const effectiveEstado = row.supply?.estado || row.client.estado;
+      if (filterEstado !== 'TODOS' && effectiveEstado !== filterEstado) return false;
+      if (onlyDuplicates && row.duplicateReasons.length === 0) return false;
+
+      if (q) {
+        const haystack = normalizeSearchText(
+          [
+            getClientDisplayName(row.client),
+            row.client.dniRuc,
+            row.supply?.codigoSuministro || '',
+            row.meter?.numero || '',
+            row.supply?.direccionPropia?.sector || row.client.direccion?.sector || '',
+          ].join(' ')
+        );
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [
+    allRows,
+    searchTerm,
+    filterTipoPersona,
+    filterTipoServicio,
+    filterFase,
+    filterEstado,
+    onlyDuplicates,
+  ]);
+
+  // Displayed rows: true Firestore cursor page when unfiltered; 25-row pages when filters active
+  const cursorRows = useMemo(
+    () => buildDirectoryRows(cursorPageClients),
+    [buildDirectoryRows, cursorPageClients]
+  );
+
+  const displayedRows = useMemo(() => {
+    if (!hasActiveFilters) return cursorRows;
+    const start = (filteredPage - 1) * PAGE_SIZE;
+    return filteredRows.slice(start, start + PAGE_SIZE);
+  }, [hasActiveFilters, cursorRows, filteredRows, filteredPage]);
+
+  const totalFilteredPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
+
+  const handleNextCursorPage = () => {
+    if (!hasMoreCursor || !lastDoc) return;
+    const nextStack = [...cursorStack.slice(0, pageIndex + 1), lastDoc];
+    setCursorStack(nextStack);
+    void loadCursorPage(lastDoc, pageIndex + 1);
   };
 
+  const handlePrevCursorPage = () => {
+    if (pageIndex === 0) return;
+    const prevIdx = pageIndex - 1;
+    void loadCursorPage(cursorStack[prevIdx] ?? null, prevIdx);
+  };
 
-  const handleDownloadTemplate = (rowsCount: number = 100) => {
-    const firstNames = ['Juan', 'Maria', 'Carlos', 'Ana', 'Jose', 'Rosa', 'Luis', 'Carmen', 'Jorge', 'Patricia', 'Pedro', 'Lucia', 'Miguel', 'Elena', 'Fernando', 'Sofia', 'Diego', 'Valeria', 'Manuel', 'Sonia', 'Ramon', 'Teresa', 'Victor', 'Yolanda', 'Raul', 'Isabel', 'Gonzalo', 'Gisela', 'Hector', 'Norma'];
-    const apPaternos = ['Quispe', 'Flores', 'Rodriguez', 'Sanchez', 'Garcia', 'Rojas', 'Diaz', 'Vargas', 'Mamani', 'Torres', 'Lopez', 'Gonzales', 'Perez', 'Chavez', 'Ramirez', 'Mendoza', 'Espinoza', 'Castillo', 'Fernandez', 'Gutierrez'];
-    const apMaternos = ['Huaman', 'Vasquez', 'Romero', 'Herrera', 'Valencia', 'Ccama', 'Condori', 'Vega', 'Morales', 'Ramos', 'Guerrero', 'Palomino', 'Silva', 'Medina', 'Paredes', 'Navarro', 'Aguilar', 'Soto', 'Meza', 'Pena'];
-    const empresas = [
-      'Constructora del Sur S.A.C.',
-      'Comercial e Inversiones Los Andes E.I.R.L.',
-      'Servicios Generales Agua Viva S.A.',
-      'Industrias Alimenticias del Valle S.R.L.',
-      'Distribuidora San Martin S.A.C.',
-      'Inversiones Yacu Manta E.I.R.L.',
-      'Multiservicios Progreso S.A.C.',
-      'Agroindustrias del Norte S.A.C.',
-      'Empresa de Transportes El Sol S.R.L.',
-      'Consultoría y Obras Santa Rosa S.A.C.'
-    ];
-    const viaTypes = ['Avenida', 'Jiron', 'Calle', 'Pasaje', 'Alameda', 'Prolongacion'];
-    const viaNames = ['Las Flores', 'Los Olivos', 'San Martin', 'Miguel Grau', 'Francisco Bolognesi', 'Arequipa', 'Tacna', 'Amazonas', 'Inca Garcilaso', 'Tupac Amaru', 'Proceres', 'Las Magnolias', 'Santa Rosa', 'Los Cedros', 'Union', 'La Paz', 'Independencia', 'El Sol', 'San Pedro', 'Los Pinos'];
-    const sectors = ['Sector San Jose', 'Sector Central', 'Zona Industrial', 'Barrio Alto', 'Sector Los Pinos', 'Barrio San Pedro', 'Sector La Victoria', 'Urbanización El Sol', 'Sector Bella Vista', 'Zona Comercial'];
-    const references = ['Frente a la plaza principal', 'A una cuadra del mercado', 'Al costado de la escuela', 'Frente a la losa deportiva', 'Junto a la posta medica', 'Detras de la iglesia', 'Esquina con el pasaje', 'Frente al parque central', 'Cerca a la comisaria', 'A la espalda del estadio'];
+  const handleRevealDni = async (client: ClientRecord) => {
+    const currentlyRevealed = Boolean(revealedClientIds[client.id]);
+    setRevealedClientIds((prev) => ({ ...prev, [client.id]: !currentlyRevealed }));
 
-    const rows = [];
-    const totalToGen = rowsCount === 100 ? 100 : 2;
-
-    for (let i = 0; i < totalToGen; i++) {
-      const isEmpresa = i % 10 === 9; // 10% empresas
-      const tipoPersona = isEmpresa ? 'EMPRESA' : 'PERSONA';
-      
-      let nombres = '';
-      let apPaterno = '';
-      let apMaterno = '';
-      let dniRuc = '';
-      let email = '';
-
-      if (isEmpresa) {
-        const empIndex = Math.floor(i / 10) % empresas.length;
-        nombres = empresas[empIndex];
-        apPaterno = '';
-        apMaterno = '';
-        dniRuc = `2060${String(100000 + i * 31).padStart(7, '0')}`;
-        email = `contacto${i + 1}@empresa.com`;
-      } else {
-        const fn1 = firstNames[i % firstNames.length];
-        const fn2 = (i % 3 === 0) ? ` ${firstNames[(i + 5) % firstNames.length]}` : '';
-        nombres = `${fn1}${fn2}`;
-        apPaterno = apPaternos[i % apPaternos.length];
-        apMaterno = apMaternos[(i + 3) % apMaternos.length];
-        dniRuc = String(40000000 + i * 137).slice(0, 8);
-        const cleanName = fn1.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-        const cleanPat = apPaterno.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-        email = `${cleanName}.${cleanPat}${i + 1}@gmail.com`;
-      }
-
-      const tipo = (i % 3 === 0) ? 'SOCIO' : 'USUARIO';
-      const suministro = String(i + 1).padStart(4, '0');
-      const medidor = `MED-${String(1001 + i).padStart(4, '0')}`;
-      const faseSuministro = (i % 8 === 0 || isEmpresa) ? 'TRIFASICO' : 'MONOFASICO';
-      const tipoVia = viaTypes[i % viaTypes.length];
-      const nombreVia = viaNames[i % viaNames.length];
-      const numero = String(102 + (i % 45) * 8);
-      const sector = sectors[i % sectors.length];
-      const referencia = references[i % references.length];
-      const telefono = `9${String(87654321 - i * 54321).slice(0, 8)}`;
-
-      rows.push({
-        'Tipo Persona': tipoPersona,
-        Nombres: nombres,
-        'Apellido Paterno': apPaterno,
-        'Apellido Materno': apMaterno,
-        'DNI/RUC': dniRuc,
-        Tipo: tipo,
-        Suministro: suministro,
-        Medidor: medidor,
-        'Fase Suministro': faseSuministro,
-        'Tipo Via': tipoVia,
-        'Nombre Via': nombreVia,
-        Numero: numero,
-        Sector: sector,
-        Referencia: referencia,
-        Telefono: telefono,
-        Correo: email
+    if (!currentlyRevealed && user && userRole) {
+      await appendAuditLog({
+        uid: user.uid,
+        rol: userRole,
+        usuarioEmail: user.email || undefined,
+        accion: 'VER_DATO_SENSIBLE',
+        modulo: 'CLIENTES',
+        documentoAfectado: `clients/${client.id}`,
+        valoresAntes: null,
+        valoresDespues: {
+          campo: 'dniRuc',
+          titular: getClientDisplayName(client),
+        },
       });
     }
-
-    const ws = XLSX.utils.json_to_sheet(rows);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Plantilla');
-    const filename = totalToGen === 100 ? 'Plantilla_100_Clientes.xlsx' : 'Plantilla_Clientes.xlsx';
-    XLSX.writeFile(wb, filename);
-    toast.success(`Plantilla descargada (${totalToGen} registros).`);
   };
+
+  const handleReactivate = async (row: DirectoryRow) => {
+    if (!user || !userRole || !row.supply) return;
+    const ok = await confirm({
+      title: 'Reactivar Servicio Cortado',
+      type: 'warning',
+      confirmLabel: 'Verificar Deuda y Reactivar',
+      message: `Se verificará que el suministro ${row.supply.codigoSuministro} tenga deuda cero (consumos y multas) y se cobrará ${formatCurrency(settings.costoReconexion)} por reconexión en efectivo.`,
+    });
+    if (!ok) return;
+
+    try {
+      const res = await reactivateCutSupply({
+        codigoSuministro: row.supply.codigoSuministro,
+        clientId: row.client.id,
+        costoReconexion: settings.costoReconexion,
+        metodoPago: 'EFECTIVO',
+        actor: { uid: user.uid, role: userRole, email: user.email || undefined },
+      });
+      toast.success(
+        `Suministro ${row.supply.codigoSuministro} reactivado${res.comprobante ? ` (${res.comprobante})` : ''}.`
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'No se pudo reactivar el suministro.');
+    }
+  };
+
+  const handleConvertToSocio = async (row: DirectoryRow) => {
+    if (!user || !userRole || !row.supply) return;
+    const ok = await confirm({
+      title: 'Convertir Suministro a Socio',
+      message: `¿Confirmas convertir el suministro ${row.supply.codigoSuministro} (${getClientDisplayName(row.client)}) a categoría SOCIO?`,
+      confirmLabel: 'Convertir a Socio',
+    });
+    if (!ok) return;
+
+    try {
+      await convertSupplyToSocio({
+        codigoSuministro: row.supply.codigoSuministro,
+        clientId: row.client.id,
+        actor: { uid: user.uid, role: userRole, email: user.email || undefined },
+      });
+      toast.success(`Suministro ${row.supply.codigoSuministro} actualizado a SOCIO.`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'No se pudo convertir a Socio.');
+    }
+  };
+
+  const handleExportExcel = () => {
+    const rowsToExport = (hasActiveFilters ? filteredRows : allRows).map((r) => ({
+      CodigoSuministro: r.supply?.codigoSuministro || 'Sin suministro',
+      Titular: getClientDisplayName(r.client),
+      TipoPersona: r.client.tipoPersona,
+      DNI_RUC: r.client.dniRuc,
+      Telefono: r.client.telefono,
+      Categoria: r.supply ? (r.supply.isSocio ? 'SOCIO' : 'USUARIO') : r.client.tipo,
+      Fase: r.supply?.faseSuministro || '—',
+      Medidor: r.meter?.numero || '—',
+      Estado: r.supply?.estado || r.client.estado,
+      Direccion: formatStructuredAddress(r.supply?.direccionPropia || r.client.direccion),
+    }));
+    exportRowsToExcel(rowsToExport, 'Clientes_Suministros', 'Padron_Clientes_PACCHA.xlsx');
+    toast.success('Excel exportado con protección contra inyección de fórmulas.');
+  };
+
+  const handleExportPdf = () => {
+    const source = hasActiveFilters ? filteredRows : allRows;
+    exportTableToPdf({
+      title: 'Padrón de Clientes y Suministros',
+      subtitle: `${source.length} registros`,
+      headers: ['Suministro', 'Titular', 'DNI/RUC', 'Categoría', 'Fase', 'Medidor', 'Estado'],
+      rows: source.map((r) => [
+        r.supply?.codigoSuministro || '—',
+        getClientDisplayName(r.client),
+        maskDocumentNumber(r.client.dniRuc),
+        r.supply ? (r.supply.isSocio ? 'SOCIO' : 'USUARIO') : r.client.tipo,
+        r.supply?.faseSuministro || '—',
+        r.meter?.numero || '—',
+        r.supply?.estado || r.client.estado,
+      ]),
+      filename: 'Padron_Clientes_PACCHA.pdf',
+      landscape: true,
+    });
+    toast.success('Reporte PDF descargado.');
+  };
+
+  const handleCloseNuevaVenta = () => {
+    setNuevaVentaOpen(false);
+    if (searchParams.get('nuevaVenta')) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('nuevaVenta');
+      setSearchParams(next, { replace: true });
+    }
+  };
+
+  if (loading) {
+    return (
+      <LoadingState
+        title="Cargando padrón de clientes y suministros"
+        description="Consultando clientes, suppliesInfo y medidores..."
+      />
+    );
+  }
+
+  if (error) {
+    return <ErrorState title="Error al cargar clientes" description={error} onRetry={() => window.location.reload()} />;
+  }
 
   return (
     <div className="space-y-6">
-      <div className="sm:flex sm:items-center sm:justify-between">
+      {/* Header & Primary Action */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold leading-7 text-slate-100 sm:truncate sm:text-3xl sm:tracking-tight">
-            Gestión de Clientes
+          <h2 className="text-2xl font-bold text-slate-100 flex items-center gap-2.5">
+            <Users className="w-6 h-6 text-[#3B82F6]" />
+            <span>Gestión de Clientes y Suministros</span>
           </h2>
-          <p className="mt-1 text-sm text-slate-400">
-            Directorio de socios y usuarios de la central.
+          <p className="text-sm text-slate-400 mt-1">
+            Padrón de socios y usuarios ({allClients.length} clientes · {supplies.length} suministros)
           </p>
         </div>
-        <div className="mt-4 sm:mt-0 flex flex-wrap gap-2">
-          <input 
-            type="file" 
-            accept=".xlsx, .xls, .csv" 
-            className="hidden" 
-            ref={fileInputRef} 
-            onChange={handleFileUpload} 
-          />
-          <Button variant="outline" className="hidden sm:inline-flex" onClick={() => handleDownloadTemplate(100)}>
-            <Download className="-ml-1 mr-2 h-5 w-5 text-emerald-400" aria-hidden="true" />
-            Plantilla (100 filas)
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Button type="button" variant="outline" size="sm" onClick={handleExportExcel} className="gap-1.5">
+            <Download className="w-4 h-4 text-emerald-400" />
+            <span>Exportar Excel</span>
           </Button>
-          <Button variant="outline" className="hidden sm:inline-flex" onClick={() => handleDownloadTemplate(2)}>
-            <Download className="-ml-1 mr-2 h-5 w-5" aria-hidden="true" />
-            Plantilla Corta
+          <Button type="button" variant="outline" size="sm" onClick={handleExportPdf} className="gap-1.5">
+            <FileText className="w-4 h-4 text-blue-400" />
+            <span>Exportar PDF</span>
           </Button>
-          {userRole !== 'FISCALIZADOR' && (
+          {!readOnly && (
             <>
-              <Button variant="outline" onClick={() => fileInputRef.current?.click()}>
-                <Upload className="-ml-1 mr-2 h-5 w-5" aria-hidden="true" />
-                Importar Excel
-              </Button>
-              <Button 
-                onClick={() => setIsNuevaVentaOpen(true)}
-                className="bg-blue-600 hover:bg-blue-700 text-white shadow-lg shadow-blue-900/20"
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setImportModalOpen(true)}
+                className="gap-1.5"
               >
-                <Plus className="-ml-1 mr-2 h-5 w-5" aria-hidden="true" />
-                Nueva Venta
+                <FileSpreadsheet className="w-4 h-4 text-amber-400" />
+                <span>Importar Excel</span>
+              </Button>
+              <Button
+                type="button"
+                variant="success"
+                onClick={() => setNuevaVentaOpen(true)}
+                className="gap-2"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Nueva Venta</span>
               </Button>
             </>
           )}
         </div>
       </div>
 
-      {React.useMemo(() => {
-        const supplySet: Record<string, string[]> = {};
-        const meterSet: Record<string, string[]> = {};
-        clients.forEach(c => {
-           const sups = c.suministros?.length ? c.suministros : [c.codigoSuministro].filter(Boolean);
-           sups.forEach(s => {
-             if (!s) return;
-             const normalizedSup = normalizeSupplyCode(s as string);
-             if (!supplySet[normalizedSup]) supplySet[normalizedSup] = [];
-             supplySet[normalizedSup].push(c.id);
-           });
-           if (c.numeroMedidor) {
-             if (!meterSet[c.numeroMedidor]) meterSet[c.numeroMedidor] = [];
-             meterSet[c.numeroMedidor].push(c.id);
-           }
-        });
-        const duplicatesS = Object.entries(supplySet).filter(([_, ids]) => ids.length > 1);
-        const duplicatesM = Object.entries(meterSet).filter(([_, ids]) => ids.length > 1);
-        if (duplicatesS.length === 0 && duplicatesM.length === 0) return null;
-        
-        return (
-          <div className="bg-amber-900/40 border border-amber-600/50 p-4 rounded-md">
-             <h3 className="text-amber-400 font-semibold text-sm mb-2 flex items-center gap-2">
-                <AlertCircle className="w-4 h-4" />
-                Advertencia: Se encontraron registros duplicados en el sistema
-             </h3>
-             <ul className="text-sm text-amber-200 list-disc pl-5 mt-2 space-y-1">
-                {duplicatesS.map(([sup, ids]) => (
-                   <li key={`sup-${sup}`}>El suministro <strong>{sup}</strong> está asignado a {ids.length} clientes. Verifique y corrija los registros.</li>
-                ))}
-                {duplicatesM.map(([med, ids]) => (
-                   <li key={`med-${med}`}>El medidor <strong>{med}</strong> está asignado a {ids.length} clientes. Verifique y corrija los registros.</li>
-                ))}
-             </ul>
+      {/* Duplicate Visual Alert */}
+      {totalDuplicatesCount > 0 && (
+        <div className="p-4 rounded-xl bg-[#F59E0B]/10 border border-[#F59E0B]/30 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 text-sm text-amber-200">
+            <AlertTriangle className="w-5 h-5 text-[#F59E0B] shrink-0" />
+            <span>
+              Se detectaron <strong>{totalDuplicatesCount}</strong> registro(s) con posibles duplicados
+              (DNI/RUC o medidor compartido).
+            </span>
           </div>
-        );
-      }, [clients])}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setOnlyDuplicates((prev) => !prev)}
+          >
+            {onlyDuplicates ? 'Ver todos los registros' : 'Filtrar duplicados'}
+          </Button>
+        </div>
+      )}
 
-      <Card className="bg-slate-900/30 border-slate-800">
-        <CardContent className="p-6 space-y-6">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-4">
-            <div className="flex items-center space-x-2 text-slate-100">
-              <Filter className="h-5 w-5 text-blue-500" />
-              <h3 className="text-lg font-semibold">Búsqueda Avanzada y Filtros</h3>
-            </div>
-            <div className="flex items-center gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleExportClientsPDF}
-                className="border-slate-700 text-slate-200 hover:bg-slate-800 flex items-center gap-2"
-              >
-                <FileText className="h-4 w-4 text-rose-500" />
-                Exportar PDF
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleExportClientsExcel}
-                className="border-slate-700 text-slate-200 hover:bg-slate-800 flex items-center gap-2"
-              >
-                <Download className="h-4 w-4 text-emerald-500" />
-                Exportar Excel
-              </Button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-            {/* Search Supply Code */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-slate-400">Código de Suministro</label>
-              <div className="relative">
-                <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
-                <input
-                  type="text"
-                  placeholder="Ej: SUM-0001"
-                  value={searchSupplyCode}
-                  onChange={(e) => setSearchSupplyCode(e.target.value)}
-                  className="w-full bg-[#0B0E14] border border-slate-700 rounded-md py-1.5 pl-9 pr-3 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
-                />
-              </div>
-            </div>
-
-            {/* Search DNI/RUC */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-slate-400">DNI o RUC</label>
-              <div className="relative">
-                <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
-                <input
-                  type="text"
-                  placeholder="Ej: 10456..."
-                  value={searchDniRuc}
-                  onChange={(e) => setSearchDniRuc(e.target.value)}
-                  className="w-full bg-[#0B0E14] border border-slate-700 rounded-md py-1.5 pl-9 pr-3 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
-                />
-              </div>
-            </div>
-
-            {/* Search Name */}
-            <div className="space-y-1.5 md:col-span-2">
-              <label className="text-xs font-semibold text-slate-400">Nombres y Apellidos / Razón Social</label>
-              <div className="relative">
-                <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
-                <input
-                  type="text"
-                  placeholder="Buscar por cliente..."
-                  value={searchName}
-                  onChange={(e) => setSearchName(e.target.value)}
-                  className="w-full bg-[#0B0E14] border border-slate-700 rounded-md py-1.5 pl-9 pr-3 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
-                />
-              </div>
-            </div>
-
-            {/* Filter Tipo Persona */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-slate-400">Tipo de Cliente</label>
-              <select
-                value={personTypeFilter}
-                onChange={(e) => setPersonTypeFilter(e.target.value as any)}
-                className="w-full bg-[#0B0E14] border border-slate-700 rounded-md py-1.5 px-3 text-sm text-slate-100 focus:outline-none focus:ring-1 focus:ring-blue-500 [&>option]:bg-slate-900"
-              >
-                <option value="TODOS">Todos los Tipos</option>
-                <option value="PERSONA">Persona Natural</option>
-                <option value="EMPRESA">Empresa / Razón Social</option>
-              </select>
-            </div>
-
-            {/* Filter Tipo Socio */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-slate-400">Tipo de Socio</label>
-              <select
-                value={socioTypeFilter}
-                onChange={(e) => setSocioTypeFilter(e.target.value as any)}
-                className="w-full bg-[#0B0E14] border border-slate-700 rounded-md py-1.5 px-3 text-sm text-slate-100 focus:outline-none focus:ring-1 focus:ring-blue-500 [&>option]:bg-slate-900"
-              >
-                <option value="TODOS">Todos</option>
-                <option value="SOCIO">Socio</option>
-                <option value="USUARIO">Usuario</option>
-              </select>
-            </div>
-
-            {/* Filter Tipo Servicio */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-slate-400">Tipo de Servicio</label>
-              <select
-                value={serviceTypeFilter}
-                onChange={(e) => setServiceTypeFilter(e.target.value as any)}
-                className="w-full bg-[#0B0E14] border border-slate-700 rounded-md py-1.5 px-3 text-sm text-slate-100 focus:outline-none focus:ring-1 focus:ring-blue-500 [&>option]:bg-slate-900"
-              >
-                <option value="TODOS">Todos los Servicios</option>
-                <option value="MONOFASICO">Monofásico</option>
-                <option value="TRIFASICO">Trifásico</option>
-              </select>
-            </div>
-
-            {/* Filter Estado Servicio */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-slate-400">Estado del Servicio</label>
-              <select
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value as any)}
-                className="w-full bg-[#0B0E14] border border-slate-700 rounded-md py-1.5 px-3 text-sm text-slate-100 focus:outline-none focus:ring-1 focus:ring-blue-500 [&>option]:bg-slate-900"
-              >
-                <option value="TODOS">Todos los Estados</option>
-                <option value="ACTIVO">Activo</option>
-                <option value="INACTIVO">Inactivo</option>
-                <option value="CORTADO">En Corte</option>
-              </select>
-            </div>
-          </div>
-
-          {isAnyFilterActive && (
-            <div className="flex justify-end pt-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={clearClientFilters}
-                className="border-dashed border-red-500/40 text-red-400 hover:bg-red-500/10 flex items-center gap-1.5"
-              >
-                <X className="h-4 w-4" />
-                Limpiar Filtros Avanzados
-              </Button>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
+      {/* Combined Filters */}
       <Card>
-        <CardContent className="p-0">
-
-          <Pagination
-            currentPage={currentPage}
-            totalPages={totalPages}
-            totalItems={sortedClients.length}
-            itemsPerPage={itemsPerPage}
-            onPageChange={setCurrentPage}
-            onItemsPerPageChange={(items) => { setItemsPerPage(items); setCurrentPage(1); }}
-            disableTopBorder={true}
-          />
-
-          <div className="overflow-x-auto">
-            <table className="min-w-full divide-y divide-slate-800">
-              <thead className="bg-slate-800/50">
-                <tr>
-                  <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-slate-400 uppercase tracking-wider">
-                    <div className="flex flex-wrap gap-2 items-center">
-                      <span className="mr-2">Cliente / Suministro:</span>
-                      <button type="button" onClick={() => handleSort('nombre')} className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${sortField === 'nombre' ? 'bg-blue-600 text-white border border-blue-500' : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700'}`}>
-                        NOMBRE {renderSortIndicator('nombre')}
-                      </button>
-                      <button type="button" onClick={() => handleSort('codigoSuministro')} className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${sortField === 'codigoSuministro' ? 'bg-blue-600 text-white border border-blue-500' : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700'}`}>
-                        SUMINISTRO {renderSortIndicator('codigoSuministro')}
-                      </button>
-                      <button type="button" onClick={() => handleSort('dni')} className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${sortField === 'dni' ? 'bg-blue-600 text-white border border-blue-500' : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700'}`}>
-                        DNI {renderSortIndicator('dni')}
-                      </button>
-                    </div>
-                  </th>
-                  <th scope="col" onClick={() => handleSort('direccion')} className="px-6 py-3 text-left text-xs font-medium text-slate-400 uppercase tracking-wider cursor-pointer hover:bg-slate-800 hover:text-white select-none transition-colors">
-                    Contacto {renderSortIndicator('direccion')}
-                  </th>
-                  <th scope="col" onClick={() => handleSort('tipo')} className="px-6 py-3 text-left text-xs font-medium text-slate-400 uppercase tracking-wider cursor-pointer hover:bg-slate-800 hover:text-white select-none transition-colors">
-                    Tipo {renderSortIndicator('tipo')}
-                  </th>
-                  <th scope="col" onClick={() => handleSort('estado')} className="px-6 py-3 text-left text-xs font-medium text-slate-400 uppercase tracking-wider cursor-pointer hover:bg-slate-800 hover:text-white select-none transition-colors">
-                    Estado {renderSortIndicator('estado')}
-                  </th>
-                  <th scope="col" onClick={() => handleSort('asisPercent')} className="px-6 py-3 text-left text-xs font-medium text-slate-400 uppercase tracking-wider cursor-pointer hover:bg-slate-800 hover:text-white select-none transition-colors">
-                    Asistencia {renderSortIndicator('asisPercent')}
-                  </th>
-                  <th scope="col" className="relative px-6 py-3">
-                    <span className="sr-only">Acciones</span>
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="bg-[#0B0E14] divide-y divide-slate-800">
-                {currentClients.length > 0 ? currentClients.map((client) => {
-                  const pendingDebtsCount = consumptions.filter(c => c.clientId === client.id && c.estadoPago === 'PENDIENTE').length;
-                  const aptForCut = pendingDebtsCount >= 3 && client.estado !== 'CORTADO';
-                  
-                  const isClientSocio = (client.suministros?.length ? client.suministros : [client.codigoSuministro]).some(sup => {
-                     return suppliesInfo?.find(s => s.codigo === sup)?.isSocio ?? (client.tipo === 'SOCIO');
-                  }) || client.tipo === 'SOCIO';
-
-                  // Calculate attendance percentage
-                  let asisPercent = 0;
-                  if (isClientSocio) {
-                    const asambleas = meetings.filter(m => m.tipo === 'ASAMBLEA' && m.estado === 'FINALIZADA');
-                    const asambleasAsistidas = asambleas.filter(m => m.asistencia[client.id] === 'ASISTIO' || m.asistencia[client.id] === 'JUSTIFICO');
-                    asisPercent = asambleas.length > 0 ? Math.round((asambleasAsistidas.length / asambleas.length) * 100) : 100;
-                  }
-
-                  return (
-                  <tr key={client.id} className="hover:bg-slate-800/50">
-                    <td className="px-6 py-4 whitespace-normal min-w-[250px]">
-                      <div className="flex items-center">
-                        <div className="flex-shrink-0 h-10 w-10 bg-slate-100 rounded-full flex items-center justify-center">
-                          <User className="h-5 w-5 text-slate-500" />
-                        </div>
-                        <div className="ml-4 break-words">
-                          <div className="text-sm text-slate-100 flex flex-wrap gap-2 items-center">
-                             {client.nombre ? client.nombre : `${client.nombres} ${client.apellidos}`.trim()}
-                             {aptForCut && (
-                                <span title="Apto para corte: 3 o más deudas pendientes" className="px-2 py-0.5 rounded text-[10px] font-bold bg-red-900/50 text-red-400 border border-red-500/20 whitespace-nowrap">
-                                  APTO PARA CORTE ({pendingDebtsCount} deudas)
-                                </span>
-                             )}
-                          </div>
-                          <div className="text-xs text-slate-400 mt-1 mb-1">
-                             {client.tipoPersona === 'EMPRESA' ? 'RUC' : 'DNI'}: {client.dni} 
-                             {client.numeroMedidor && (
-                                <span className="ml-2">| Medidor: {client.numeroMedidor}</span>
-                             )}
-                          </div>
-                          <div className="mt-2 flex flex-col gap-1">
-                             {(client.suministros?.length ? client.suministros : [client.codigoSuministro]).filter(Boolean).map(sup => {
-                                const isSocio = suppliesInfo?.find(s => s.codigo === sup)?.isSocio ?? (client.tipo === 'SOCIO');
-                                return (
-                                  <div key={sup} className="flex items-center gap-2">
-                                     <span className="font-mono text-xs bg-slate-800 text-slate-300 px-2 py-1 rounded border border-slate-700">SUM: {sup!}</span>
-                                     <span className={`px-2 py-0.5 text-[10px] font-medium rounded-full ${isSocio ? 'bg-purple-900/50 text-purple-300 border border-purple-500/30' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
-                                       {isSocio ? 'SOCIO' : 'USUARIO'}
-                                     </span>
-                                     {!isSocio && userRole !== 'FISCALIZADOR' && (
-                                       <button
-                                         onClick={async () => {
-                                            const confirmSocio = await confirm({
-                                              title: 'Convertir a Socio',
-                                              message: `¿Convertir el suministro ${sup} a SOCIO permanentemente?`,
-                                              type: 'confirm',
-                                              confirmLabel: 'Sí, convertir'
-                                            });
-                                            if (confirmSocio) {
-                                              markSupplyAsSocio(sup!);
-                                              toast.success(`Suministro ${sup} ahora es SOCIO`);
-                                            }
-                                         }}
-                                         className="text-[10px] text-blue-400 hover:text-blue-300 underline"
-                                       >
-                                         Hacer Socio
-                                       </button>
-                                     )}
-                                  </div>
-                                );
-                             })}
-                          </div>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="px-6 py-4 whitespace-normal min-w-[200px] max-w-[300px] break-words">
-                      <div className="text-sm text-slate-100">{client.telefono}</div>
-                      <div className="text-sm text-slate-400">{client.direccion} {client.numeroDireccion ? `N° ${client.numeroDireccion}` : ''} {client.referenciaDireccion ? `(${client.referenciaDireccion})` : ''}</div>
-                    </td>
-                    <td className="px-6 py-4 whitespace-nowrap">
-                      <div className="flex flex-col gap-1 items-start">
-                        <Badge variant={isClientSocio ? 'success' : 'info'}>
-                          {isClientSocio ? 'SOCIO' : 'USUARIO'}
-                        </Badge>
-                        {client.faseSuministro && (
-                          <Badge variant="info" className="text-slate-400 border-slate-700">
-                            {client.faseSuministro}
-                          </Badge>
-                        )}
-                      </div>
-                    </td>
-                    <td className="px-6 py-4 whitespace-nowrap">
-                      <Badge variant={client.estado === 'ACTIVO' ? 'success' : client.estado === 'CORTADO' ? 'danger' : 'warning'}>
-                        {client.estado}
-                      </Badge>
-                    </td>
-                    <td className="px-6 py-4 whitespace-nowrap">
-                      {isClientSocio ? (
-                        <div className="flex items-center">
-                          <div className="w-16 bg-slate-700 rounded-full h-2 mr-2">
-                            <div className={`h-2 rounded-full ${asisPercent >= 80 ? 'bg-emerald-500' : asisPercent >= 50 ? 'bg-yellow-500' : 'bg-red-500'}`} style={{ width: `${asisPercent}%` }}></div>
-                          </div>
-                          <span className="text-xs text-slate-300">{asisPercent}%</span>
-                        </div>
-                      ) : (
-                         <span className="text-xs text-slate-500">-</span>
-                      )}
-                    </td>
-                    <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium space-x-2">
-                       {userRole !== 'FISCALIZADOR' && aptForCut && (
-                          <button 
-                            onClick={async () => {
-                              const confirmCut = await confirm({
-                                title: 'Corte de Servicio',
-                                message: '¿Desea marcar el servicio como EN CORTE?',
-                                type: 'danger',
-                                confirmLabel: 'Sí, cortar',
-                                cancelLabel: 'Cancelar'
-                              });
-                              if(confirmCut) {
-                                updateClient(client.id, { estado: 'CORTADO' });
-                              }
-                            }}
-                            className="text-red-500 hover:text-red-700 underline underline-offset-2 mr-3 font-semibold"
-                          >
-                            En corte
-                          </button>
-                       )}
-                       {userRole !== 'FISCALIZADOR' && client.estado === 'CORTADO' && (
-                         <button 
-                           onClick={async () => {
-                             if(pendingDebtsCount > 0) {
-                               toast.error('El cliente no puede ser reactivado porque tiene deudas pendientes.');
-                             } else {
-                               const confirmReact = await confirm({
-                                 title: 'Reactivar Servicio',
-                                 message: '¿Desea REACTIVAR el servicio del cliente?',
-                                 type: 'info',
-                                 confirmLabel: 'Reactivar',
-                                 cancelLabel: 'Cancelar'
-                               });
-                               if(confirmReact) {
-                                 updateClient(client.id, { estado: 'ACTIVO' });
-                               }
-                             }
-                           }}
-                           className={`${pendingDebtsCount > 0 ? "text-slate-500 cursor-not-allowed" : "text-emerald-500 hover:text-emerald-400"} mr-3 font-semibold`}
-                         >
-                           Reactivar
-                         </button>
-                       )}
-                      <button 
-                        onClick={() => navigate(`/consumo?tab=recibos&clientId=${client.id}`)}
-                        className="text-amber-500 hover:text-amber-400 mr-3 font-semibold"
-                        title="Ver Historial de Recibos"
-                      >
-                        Recibos
-                      </button>
-                      {userRole !== 'FISCALIZADOR' && (
-                        <button 
-                          onClick={() => openEditModal(client)}
-                          className="text-blue-600 hover:text-blue-900 mr-3"
-                        >
-                          Editar
-                        </button>
-                      )}
-                      {userRole !== 'FISCALIZADOR' && client.suministros && client.suministros.length > 0 && (
-                         <button 
-                         onClick={() => {
-                           setTransferState({ 
-                             client, supplyCode: client.suministros![0], toClientId: '', mode: 'EXISTING', monto: 0, observacion: `CAMBIO DE TITULARIDAD - SUMINISTRO: ${normalizeSupplyCode(client.suministros![0])}`,
-                             newClientData: { 
-                                nombres: '', apellidos: '', tipoPersona: 'PERSONA', dni: '', direccion: '', 
-                                numeroDireccion: '', referenciaDireccion: '', telefono: '', correo: '', 
-                                codigoSuministro: '', suministros: [], tipo: 'USUARIO', estado: 'ACTIVO' 
-                             }
-                           });
-                           setIsTransferModalOpen(true);
-                         }}
-                         className="text-purple-500 hover:text-purple-700 font-semibold"
-                        >
-                          Transferir
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                )}) : (
-                  <tr>
-                    <td colSpan={7} className="px-6 py-10 text-center text-slate-400">
-                      No se encontraron registros que coincidan con la búsqueda.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-            
-            {/* Pagination Controls */}
-            <Pagination
-              currentPage={currentPage}
-              totalPages={totalPages}
-              totalItems={sortedClients.length}
-              itemsPerPage={itemsPerPage}
-              onPageChange={setCurrentPage}
-              onItemsPerPageChange={(items) => { setItemsPerPage(items); setCurrentPage(1); }}
+        <CardContent className="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+          <div className="lg:col-span-2 relative">
+            <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Buscar por suministro, DNI/RUC, nombre o medidor..."
+              className="w-full pl-9 pr-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100 placeholder:text-slate-500"
             />
           </div>
+
+          <select
+            value={filterTipoPersona}
+            onChange={(e) => setFilterTipoPersona(e.target.value as 'TODOS' | 'PERSONA' | 'EMPRESA')}
+            className="px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100"
+          >
+            <option value="TODOS">Persona: Todas</option>
+            <option value="PERSONA">Persona Natural</option>
+            <option value="EMPRESA">Persona Jurídica</option>
+          </select>
+
+          <select
+            value={filterTipoServicio}
+            onChange={(e) => setFilterTipoServicio(e.target.value as 'TODOS' | 'SOCIO' | 'USUARIO')}
+            className="px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100"
+          >
+            <option value="TODOS">Tipo: Todos</option>
+            <option value="SOCIO">Solo Socios</option>
+            <option value="USUARIO">Solo Usuarios</option>
+          </select>
+
+          <select
+            value={filterFase}
+            onChange={(e) => setFilterFase(e.target.value as 'TODOS' | 'MONOFASICO' | 'TRIFASICO')}
+            className="px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100"
+          >
+            <option value="TODOS">Fase: Todas</option>
+            <option value="MONOFASICO">Monofásico</option>
+            <option value="TRIFASICO">Trifásico</option>
+          </select>
+
+          <select
+            value={filterEstado}
+            onChange={(e) =>
+              setFilterEstado(e.target.value as 'TODOS' | 'ACTIVO' | 'PRE_CORTE' | 'CORTADO' | 'INACTIVO')
+            }
+            className="px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100"
+          >
+            <option value="TODOS">Estado: Todos</option>
+            <option value="ACTIVO">Activo</option>
+            <option value="PRE_CORTE">Pre-Corte</option>
+            <option value="CORTADO">Cortado</option>
+            <option value="INACTIVO">Inactivo</option>
+          </select>
         </CardContent>
       </Card>
 
-      {/* Modal for Add Client */}
-      {isModalOpen && (
-        <div className="fixed inset-0 z-50 overflow-y-auto" aria-labelledby="modal-title" role="dialog" aria-modal="true">
-          <div className="flex items-end justify-center min-h-screen pt-4 px-4 pb-20 text-center sm:block sm:p-0">
-            <div className="fixed inset-0 bg-slate-900 bg-opacity-75 transition-opacity" onClick={() => setIsModalOpen(false)}></div>
-            <span className="hidden sm:inline-block sm:align-middle sm:h-screen" aria-hidden="true">&#8203;</span>
-            <div className="relative z-10 inline-block align-bottom bg-[#0B0E14] rounded-lg text-left overflow-hidden shadow-xl transform transition-all sm:my-8 sm:align-middle sm:max-w-lg sm:w-full">
-              <form onSubmit={handleSubmit}>
-                <div className="bg-[#0B0E14] px-4 pt-5 pb-4 sm:p-6 sm:pb-4">
-                  <div className="sm:flex sm:items-start">
-                    <div className="mt-3 text-center sm:mt-0 sm:ml-4 sm:text-left w-full">
-                      <h3 className="text-lg leading-6 font-medium text-slate-100" id="modal-title">
-                        {editingId ? 'Editar Cliente' : 'Registrar Nuevo Cliente'}
-                      </h3>
-                      <div className="mt-4 space-y-4">
-                        <ClientFormFields
-                          values={{
-                            tipoPersona: formData.tipoPersona,
-                            nombres: formData.nombres,
-                            apellidoPaterno: apellidoPaterno,
-                            apellidoMaterno: apellidoMaterno,
-                            dni: formData.dni,
-                            tipoVia: formData.tipoVia,
-                            nombreVia: formData.nombreVia,
-                            numeroDireccion: formData.numeroDireccion,
-                            sector: formData.sector,
-                            referenciaDireccion: formData.referenciaDireccion,
-                            telefono: formData.telefono,
-                          }}
-                          onChange={updated => {
-                            if ('apellidoPaterno' in updated) {
-                              setApellidoPaterno(updated.apellidoPaterno!);
-                            }
-                            if ('apellidoMaterno' in updated) {
-                              setApellidoMaterno(updated.apellidoMaterno!);
-                            }
-                            setFormData(prev => ({
-                              ...prev,
-                              ...updated,
-                              nombres: updated.nombres !== undefined ? updated.nombres : prev.nombres
-                            }));
-                          }}
-                        />
+      {/* Directory Table */}
+      <Card>
+        {displayedRows.length === 0 ? (
+          <CardContent className="p-8">
+            <EmptyState
+              title="Sin clientes o suministros coincidentes"
+              description={
+                hasActiveFilters
+                  ? 'Pruebe ajustando los filtros de búsqueda.'
+                  : 'Registre la primera venta de servicio usando el botón "Nueva Venta".'
+              }
+            />
+          </CardContent>
+        ) : (
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-sm">
+                <thead>
+                  <tr className="border-b border-slate-800 bg-slate-900/60 text-xs uppercase text-slate-400">
+                    <th className="py-3 px-4 font-semibold">Suministro</th>
+                    <th className="py-3 px-4 font-semibold">Titular / Razón Social</th>
+                    <th className="py-3 px-4 font-semibold">DNI / RUC</th>
+                    <th className="py-3 px-4 font-semibold">Tipo / Fase</th>
+                    <th className="py-3 px-4 font-semibold">Medidor</th>
+                    <th className="py-3 px-4 font-semibold">Estado</th>
+                    <th className="py-3 px-4 font-semibold text-right">Acciones</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {displayedRows.map((row) => {
+                    const effectiveEstado = row.supply?.estado || row.client.estado;
+                    const isSocio = row.supply ? row.supply.isSocio : row.client.tipo === 'SOCIO';
+                    const isRevealed = Boolean(revealedClientIds[row.client.id]);
 
-                        <div>
-                          <label className="block text-sm font-medium text-slate-300">Cod. Suministro(s)</label>
-                          <div className="flex mt-1">
-                            <div className="flex flex-1 rounded-l-md border border-slate-700 overflow-hidden focus-within:ring-1 focus-within:ring-blue-500 focus-within:border-blue-500">
-                              <span className="inline-flex items-center px-3 border-r border-slate-700 bg-slate-800 text-slate-400 text-sm">
-                                SUM-
-                              </span>
-                              <input 
-                                type="text" 
-                                required 
-                                value={suministrosStr.split(',').map(s => s.trim().replace(/^SUM-/i, '')).join(', ')} 
-                                onChange={e => setSuministrosStr(e.target.value)} 
-                                placeholder="Ej: 001, 002" 
-                                className="flex-1 block w-full py-2 px-3 focus:outline-none sm:text-sm bg-[#0B0E14] text-slate-100" 
-                              />
-                            </div>
-                            <button 
-                              type="button" 
-                              onClick={handleAutoGenerateSuministro} 
-                              className="bg-slate-700 hover:bg-slate-600 px-3 py-2 rounded-r-md text-slate-200 text-sm whitespace-nowrap border border-l-0 border-slate-700 transition"
-                            >
-                              Generar
-                            </button>
-                          </div>
-                          <p className="text-xs text-slate-500 mt-1">Separe múltiples códigos por comas (el prefijo SUM- se añade automáticamente).</p>
-                        </div>
-
-                        <div className="grid grid-cols-3 gap-4">
-                          <div>
-                            <label className="block text-sm font-medium text-slate-300" title="Número del medidor asociado">N° Medidor (Opcional)</label>
-                            <input type="text" value={formData.numeroMedidor || ''} onChange={e => setFormData({...formData, numeroMedidor: e.target.value})} placeholder="Ej: MED-123" className="mt-1 block w-full border border-slate-700 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm bg-[#0B0E14] text-slate-100" />
-                          </div>
-                          <div title={editingId ? "El tipo de cliente general no se puede cambiar aquí. Utilice 'Hacer Socio' en los suministros específicos." : ""}>
-                            <label className="block text-sm font-medium text-slate-300">Tipo de Cliente General</label>
-                            <select disabled={!!editingId} value={formData.tipo} onChange={e => setFormData({...formData, tipo: e.target.value as any})} className="mt-1 block w-full bg-[#0B0E14] border border-slate-700 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm disabled:opacity-50">
-                              <option value="USUARIO">USUARIO (S/ {settings?.costoUsuario?.toFixed(2) || '0.30'}/kWh)</option>
-                              <option value="SOCIO">SOCIO (S/ {settings?.costoSocio?.toFixed(2) || '0.20'}/kWh)</option>
-                            </select>
-                          </div>
-                          <div>
-                            <label className="block text-sm font-medium text-slate-300">Tipo de Servicio</label>
-                            <select value={formData.faseSuministro || 'MONOFASICO'} onChange={e => setFormData({...formData, faseSuministro: e.target.value as any})} className="mt-1 block w-full bg-[#0B0E14] border border-slate-700 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-slate-100">
-                              <option value="MONOFASICO">Monofásico</option>
-                              <option value="TRIFASICO">Trifásico</option>
-                            </select>
-                          </div>
-                          <div>
-                            <label className="block text-sm font-medium text-slate-300">Estado</label>
-                            <select value={formData.estado} onChange={e => setFormData({...formData, estado: e.target.value as any})} className="mt-1 block w-full bg-[#0B0E14] border border-slate-700 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm text-slate-100">
-                              <option value="ACTIVO">ACTIVO</option>
-                              <option value="INACTIVO">INACTIVO</option>
-                              <option value="CORTADO">CORTADO</option>
-                            </select>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-                <div className="bg-slate-800/50 px-4 py-3 sm:px-6 sm:flex sm:flex-row-reverse gap-3">
-                  <Button 
-                    type="submit" 
-                    variant="primary" 
-                    disabled={!isClientModalDirty}
-                    className="w-full sm:ml-3 sm:w-auto disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    {editingId ? 'Actualizar' : 'Guardar Registro'}
-                  </Button>
-                  <Button type="button" variant="cancel" onClick={closeModal} className="mt-3 w-full sm:mt-0 sm:w-auto">
-                    Cancelar
-                  </Button>
-                </div>
-              </form>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal for Transfer Supply */}
-      {isTransferModalOpen && transferState.client && (
-        <div className="fixed inset-0 z-50 overflow-y-auto" aria-labelledby="modal-title" role="dialog" aria-modal="true">
-          <div className="flex items-end justify-center min-h-screen pt-4 px-4 pb-20 text-center sm:block sm:p-0">
-            <div className="fixed inset-0 bg-slate-900 bg-opacity-75 transition-opacity" onClick={() => setIsTransferModalOpen(false)}></div>
-            <span className="hidden sm:inline-block sm:align-middle sm:h-screen" aria-hidden="true">&#8203;</span>
-            <div className="relative z-10 inline-block align-bottom bg-[#0B0E14] rounded-lg text-left overflow-hidden shadow-xl transform transition-all sm:my-8 sm:align-middle sm:max-w-md sm:w-full">
-              <form onSubmit={async (e) => {
-                e.preventDefault();
-                if (!transferState.supplyCode) {
-                  return toast.error("Debe seleccionar un suministro.");
-                }
-                
-                let finalToClientId = transferState.toClientId;
-                
-                if (transferState.mode === 'NEW') {
-                   if (!transferState.newClientData.nombres && transferState.newClientData.tipoPersona === 'PERSONA') {
-                      return toast.error("Debe ingresar nombres.");
-                   }
-                   if (!transferState.newClientData.dni) {
-                      return toast.error("Debe ingresar DNI/RUC.");
-                   }
-                   const dniExists = clients.some(c => c.dni === transferState.newClientData.dni);
-                   if (dniExists) {
-                      return toast.error("El DNI/RUC ya se encuentra registrado.");
-                   }
-                } else {
-                  if (!transferState.toClientId) {
-                    return toast.error("Debe seleccionar un cliente de destino.");
-                  }
-                  if (transferState.client?.id === transferState.toClientId) {
-                    return toast.error("El cliente de destino no puede ser el mismo que el actual.");
-                  }
-                }
-
-                const confirmTransfer = await confirm({
-                  title: 'Transferir Suministro',
-                  message: '¿Está seguro de querer transferir la titularidad de este suministro? Todo el historial pasará al nuevo titular.',
-                  type: 'warning',
-                  confirmLabel: 'Transferir'
-                });
-                if (!confirmTransfer) {
-                  return;
-                }
-                
-                try {
-                  if (transferState.mode === 'NEW') {
-                     const createdClient = await addClient({
-                       ...transferState.newClientData,
-                       apellidos: transferState.newClientData.apellidos?.trim() || '',
-                       codigoSuministro: '',
-                       suministros: [],
-                     });
-                     finalToClientId = createdClient.id;
-                  }
-                  // Transfer after potentially creating the new client
-                  await transferSupply(transferState.client!.id, finalToClientId, transferState.supplyCode);
-
-                  // Standardize transaction tracking & receipts integration
-                  const selectedClientRaw = clients.find(c => c.id === finalToClientId);
-                  const destClientInfo = selectedClientRaw || {
-                    id: finalToClientId,
-                    nombres: transferState.newClientData.nombres,
-                    apellidos: transferState.newClientData.apellidos?.trim() || '',
-                    dni: transferState.newClientData.dni,
-                    tipo: transferState.newClientData.tipo,
-                    direccion: transferState.newClientData.direccion,
-                    suministros: [transferState.supplyCode]
-                  };
-
-                  const actualTx = await addTransaction({
-                    tipo: 'INGRESO',
-                    categoria: 'TRANSFERENCIA',
-                    monto: Number(transferState.monto || 0),
-                    descripcion: transferState.observacion || `Cambio de Titularidad - Suministro ${normalizeSupplyCode(transferState.supplyCode)}`,
-                    clientId: finalToClientId,
-                    codigoSuministro: normalizeSupplyCode(transferState.supplyCode),
-                    comprobante: '',
-                    referencia: `Transferencia Suministro: ${normalizeSupplyCode(transferState.supplyCode)}`,
-                    metodoPago: 'EFECTIVO'
-                  });
-
-                  generateGeneralPaymentReceiptPDF(actualTx, destClientInfo as any);
-                  toast.success('Suministro transferido con éxito.');
-                  setIsTransferModalOpen(false);
-                } catch(error: any) {
-                  toast.error(error.message || "Ocurrió un error en la transferencia.");
-                }
-              }}>
-                <div className="bg-[#0B0E14] px-4 pt-5 pb-4 sm:p-6 sm:pb-4 border-b border-slate-800">
-                  <h3 className="text-lg leading-6 font-medium text-slate-100 mb-4 text-purple-400">
-                    Cambio de Titularidad
-                  </h3>
-                  
-                  <div className="space-y-4">
-                    <div>
-                      <label className="block text-sm font-medium text-slate-300">Cliente Original</label>
-                      <input type="text" readOnly disabled className="mt-1 block w-full py-2 px-3 border border-slate-700 bg-slate-800 rounded-md text-slate-300 sm:text-sm" value={transferState.client.nombre || `${transferState.client.nombres} ${transferState.client.apellidos}`} />
-                    </div>
-                    
-                    <div>
-                      <label className="block text-sm font-medium text-slate-300">Suministro a transferir</label>
-                      <select 
-                        className="mt-1 block w-full py-2 px-3 border border-slate-700 bg-[#0B0E14] rounded-md text-slate-100 sm:text-sm focus:ring-purple-500 focus:border-purple-500"
-                        value={transferState.supplyCode}
-                        onChange={(e) => setTransferState({ ...transferState, supplyCode: e.target.value, observacion: `CAMBIO DE TITULARIDAD - SUMINISTRO: ${normalizeSupplyCode(e.target.value)}` })}
-                        required
+                    return (
+                      <tr
+                        key={row.key}
+                        className={`hover:bg-slate-800/30 transition-colors ${
+                          row.duplicateReasons.length > 0 ? 'bg-[#F59E0B]/5' : ''
+                        }`}
                       >
-                        {transferState.client.suministros?.map(s => (
-                           <option key={s} value={s}>{s}</option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div className="flex space-x-4 border-b border-slate-800 pb-2">
-                       <label className="inline-flex items-center">
-                         <input type="radio" className="form-radio text-purple-600 focus:ring-purple-500 bg-slate-800 border-slate-600" 
-                           checked={transferState.mode === 'EXISTING'} 
-                           onChange={() => setTransferState({ ...transferState, mode: 'EXISTING', toClientId: '' })} 
-                         />
-                         <span className="ml-2 text-sm text-slate-300">Cliente Existente</span>
-                       </label>
-                       <label className="inline-flex items-center">
-                         <input type="radio" className="form-radio text-purple-600 focus:ring-purple-500 bg-slate-800 border-slate-600" 
-                           checked={transferState.mode === 'NEW'} 
-                           onChange={() => setTransferState({ ...transferState, mode: 'NEW' })} 
-                         />
-                         <span className="ml-2 text-sm text-slate-300">Registrar Nuevo Titular</span>
-                       </label>
-                    </div>
-
-                    {transferState.mode === 'EXISTING' ? (
-                      <div>
-                        <label className="block text-sm font-medium text-slate-300 mb-1">Buscar y Seleccionar Nuevo Titular</label>
-                        <select 
-                          className="mt-1 block w-full py-2 px-3 border border-slate-700 bg-[#0B0E14] rounded-md text-slate-100 sm:text-sm focus:ring-purple-500 focus:border-purple-500 max-w-full overflow-hidden text-ellipsis"
-                          value={transferState.toClientId}
-                          onChange={(e) => setTransferState({ ...transferState, toClientId: e.target.value })}
-                          required={transferState.mode === 'EXISTING'}
-                        >
-                          <option value="">-- Seleccione el cliente destinatario --</option>
-                          {clients.filter(c => c.id !== transferState.client?.id && c.estado !== 'INACTIVO').sort((a,b) => ((a.nombre || a.apellidos || '') < (b.nombre || b.apellidos || '') ? -1 : 1)).map(c => {
-                             const totalSups = c.suministros?.length || (c.codigoSuministro ? 1 : 0);
-                             return (
-                               <option key={c.id} value={c.id}>
-                                 {c.nombre || `${c.apellidos}, ${c.nombres}`} ({c.dni}) {totalSups > 0 ? ` - Tiene ${totalSups} suministro(s)` : ''}
-                               </option>
-                             );
-                          })}
-                        </select>
-                        {transferState.toClientId && (
-                          <div className="mt-2 text-xs text-slate-400 bg-slate-800/50 p-2 rounded border border-slate-700">
-                             { (() => {
-                                 const dest = clients.find(c => c.id === transferState.toClientId);
-                                 if(!dest) return null;
-                                 const sums = dest.suministros?.length ? dest.suministros.join(', ') : dest.codigoSuministro;
-                                 return dest.suministros?.length || dest.codigoSuministro 
-                                   ? `ℹ️ Atención: Cliente seleccionado tiene suministros registrados: ${sums}` 
-                                   : '✅ Cliente seleccionado no tiene suministros registrados actualmente.';
-                             })() }
+                        <td className="py-3 px-4 align-top">
+                          <div className="font-mono font-semibold text-blue-400">
+                            {row.supply?.codigoSuministro || 'Sin suministro'}
                           </div>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="space-y-3 p-3 bg-slate-800/20 border border-slate-700 rounded-md">
-                         <h4 className="text-sm font-medium text-purple-400 mb-2">Datos del Nuevo Titular</h4>
-                         <div className="grid grid-cols-2 gap-3">
-                           <div>
-                             <label className="block text-xs font-medium text-slate-400">Tipo de Persona</label>
-                             <select 
-                               className="mt-1 w-full py-1.5 px-2 bg-slate-900 border border-slate-700 rounded text-slate-200 text-sm focus:ring-purple-500 focus:border-purple-500 outline-none"
-                               value={transferState.newClientData.tipoPersona}
-                               onChange={(e) => setTransferState({ ...transferState, newClientData: { ...transferState.newClientData, tipoPersona: e.target.value as any }})}
-                             >
-                               <option value="PERSONA">Persona Natural</option>
-                               <option value="EMPRESA">Empresa</option>
-                             </select>
-                           </div>
-                           <div>
-                             <label className="block text-xs font-medium text-slate-400">{transferState.newClientData.tipoPersona === 'EMPRESA' ? 'RUC' : 'DNI'}</label>
-                             <input 
-                               type="text" required 
-                               maxLength={transferState.newClientData.tipoPersona === 'EMPRESA' ? 11 : 8}
-                               className="mt-1 w-full py-1.5 px-2 bg-slate-900 border border-slate-700 rounded text-slate-200 text-sm focus:ring-purple-500 focus:border-purple-500 outline-none"
-                               value={transferState.newClientData.dni}
-                               onChange={(e) => setTransferState({ ...transferState, newClientData: { ...transferState.newClientData, dni: e.target.value }})}
-                             />
-                           </div>
-                         </div>
-                         {transferState.newClientData.tipoPersona === 'EMPRESA' ? (
-                           <div>
-                             <label className="block text-xs font-medium text-slate-400">Razón Social</label>
-                             <input type="text" required className="mt-1 w-full py-1.5 px-2 bg-slate-900 border border-slate-700 rounded text-slate-200 text-sm outline-none focus:ring-purple-500 focus:border-purple-500"
-                                    value={transferState.newClientData.nombres}
-                                    onChange={(e) => setTransferState({ ...transferState, newClientData: { ...transferState.newClientData, nombres: e.target.value }})}
-                             />
-                           </div>
-                         ) : (
-                           <div className="grid grid-cols-2 gap-3">
-                             <div>
-                               <label className="block text-xs font-medium text-slate-400">Nombres</label>
-                               <input type="text" required className="mt-1 w-full py-1.5 px-2 bg-slate-900 border border-slate-700 rounded text-slate-200 text-sm outline-none focus:ring-purple-500 focus:border-purple-500"
-                                      value={transferState.newClientData.nombres}
-                                      onChange={(e) => setTransferState({ ...transferState, newClientData: { ...transferState.newClientData, nombres: e.target.value }})}
-                               />
-                             </div>
-                             <div>
-                               <label className="block text-xs font-medium text-slate-400">Apellidos</label>
-                               <input type="text" required className="mt-1 w-full py-1.5 px-2 bg-slate-900 border border-slate-700 rounded text-slate-200 text-sm outline-none focus:ring-purple-500 focus:border-purple-500"
-                                      value={transferState.newClientData.apellidos}
-                                      onChange={(e) => setTransferState({ ...transferState, newClientData: { ...transferState.newClientData, apellidos: e.target.value }})}
-                               />
-                             </div>
-                           </div>
-                         )}
-                         <div className="grid grid-cols-2 gap-3">
-                            <div>
-                              <label className="block text-xs font-medium text-slate-400">Teléfono</label>
-                              <input type="tel" className="mt-1 w-full py-1.5 px-2 bg-slate-900 border border-slate-700 rounded text-slate-200 text-sm outline-none focus:ring-purple-500 focus:border-purple-500"
-                                     value={transferState.newClientData.telefono}
-                                     onChange={(e) => setTransferState({ ...transferState, newClientData: { ...transferState.newClientData, telefono: e.target.value }})}
-                              />
-                            </div>
-                            <div>
-                               <label className="block text-xs font-medium text-slate-400">Tipo Usuario</label>
-                               <select 
-                                 className="mt-1 w-full py-1.5 px-2 bg-slate-900 border border-slate-700 rounded text-slate-200 text-sm focus:ring-purple-500 focus:border-purple-500 outline-none"
-                                 value={transferState.newClientData.tipo}
-                                 onChange={(e) => setTransferState({ ...transferState, newClientData: { ...transferState.newClientData, tipo: e.target.value as any }})}
-                               >
-                                 <option value="USUARIO">USUARIO</option>
-                                 <option value="SOCIO">SOCIO (Comunero)</option>
-                               </select>
-                            </div>
-                         </div>
-                      </div>
-                    )}
-                    
-                     {/* Detalles de Cobro por Transferencia */}
-                     <div className="bg-slate-800/30 p-3 rounded-md border border-slate-800/50 space-y-3 mt-3">
-                       <div className="text-xs font-semibold text-slate-300 border-b border-slate-800 pb-1">Cobro por Trámite de Transferencia</div>
-                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                         <div>
-                           <label className="block text-xs font-medium text-slate-400">Monto del Trámite (S/)</label>
-                           <input 
-                             type="number" 
-                             step="0.10" 
-                             min="0" 
-                             className="mt-1 w-full py-1.5 px-2 bg-[#0B0E14] border border-slate-700 rounded text-emerald-400 font-bold text-sm outline-none focus:ring-purple-500 focus:border-purple-500"
-                             value={transferState.monto || 0}
-                             onChange={(e) => setTransferState({ ...transferState, monto: Number(e.target.value) })}
-                           />
-                         </div>
-                         <div>
-                           <label className="block text-xs font-medium text-slate-400">Detalle / Concepto</label>
-                           <input 
-                             type="text" 
-                             required
-                             className="mt-1 w-full py-1.5 px-2 bg-[#0B0E14] border border-slate-700 rounded text-slate-200 text-xs outline-none focus:ring-purple-500 focus:border-purple-500"
-                             value={transferState.observacion || ''}
-                             onChange={(e) => setTransferState({ ...transferState, observacion: e.target.value })}
-                           />
-                         </div>
-                       </div>
-                     </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5 max-w-[200px] truncate">
+                            {formatStructuredAddress(
+                              row.supply?.direccionPropia || row.client.direccion
+                            )}
+                          </div>
+                        </td>
 
-                     <p className="mt-2 text-xs text-amber-500 bg-amber-500/10 p-2 rounded">⚠️ Se transferirá todo el historial de lecturas, consumos y facturación asociada al suministro elegido.</p>
-                  </div>
-                </div>
-                <div className="bg-slate-900/50 px-4 py-3 sm:px-6 sm:flex sm:flex-row-reverse gap-3 border-t border-slate-800">
-                  <Button type="submit" variant="primary" className="w-full sm:ml-3 sm:w-auto">
-                    Confirmar Cambio
-                  </Button>
-                  <Button type="button" onClick={() => setIsTransferModalOpen(false)} variant="cancel" className="mt-3 w-full sm:mt-0 sm:w-auto">
-                    Cancelar
-                  </Button>
-                </div>
-              </form>
+                        <td className="py-3 px-4 align-top">
+                          <div className="font-medium text-slate-100">
+                            {getClientDisplayName(row.client)}
+                          </div>
+                          <div className="text-xs text-slate-400 mt-0.5">
+                            {row.client.tipoPersona === 'EMPRESA' ? 'Persona Jurídica' : 'Persona Natural'} ·{' '}
+                            <span className="font-mono">{row.client.telefono}</span>
+                          </div>
+                          {row.duplicateReasons.length > 0 && (
+                            <div className="mt-1 inline-flex items-center gap-1 text-[11px] text-[#F59E0B] font-medium">
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              <span>{row.duplicateReasons[0]}</span>
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-4 align-top">
+                          <button
+                            type="button"
+                            onClick={() => void handleRevealDni(row.client)}
+                            className="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-slate-900 border border-slate-700 hover:border-slate-500 font-mono text-xs text-slate-200"
+                            title={
+                              isRevealed
+                                ? 'Ocultar documento'
+                                : 'Mostrar documento (se registra en auditoría)'
+                            }
+                          >
+                            <span>
+                              {isRevealed
+                                ? row.client.dniRuc
+                                : maskDocumentNumber(row.client.dniRuc)}
+                            </span>
+                            {isRevealed ? (
+                              <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5 text-blue-400" />
+                            )}
+                          </button>
+                        </td>
+
+                        <td className="py-3 px-4 align-top">
+                          <div className="flex flex-wrap gap-1.5">
+                            <Badge variant={isSocio ? 'success' : 'info'}>
+                              {isSocio ? 'SOCIO' : 'USUARIO'}
+                            </Badge>
+                            {row.supply && (
+                              <Badge
+                                variant={
+                                  row.supply.faseSuministro === 'TRIFASICO' ? 'warning' : 'default'
+                                }
+                              >
+                                {row.supply.faseSuministro}
+                              </Badge>
+                            )}
+                          </div>
+                        </td>
+
+                        <td className="py-3 px-4 align-top font-mono text-xs text-slate-300">
+                          {row.meter ? (
+                            <div>
+                              <p className="font-semibold text-slate-200">{row.meter.numero}</p>
+                              <p className="text-[11px] text-slate-500">{row.meter.marca}</p>
+                            </div>
+                          ) : (
+                            <span className="text-slate-500">Sin asignar</span>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-4 align-top">
+                          <Badge
+                            variant={
+                              effectiveEstado === 'ACTIVO'
+                                ? 'success'
+                                : effectiveEstado === 'PRE_CORTE'
+                                  ? 'warning'
+                                  : effectiveEstado === 'CORTADO'
+                                    ? 'danger'
+                                    : 'default'
+                            }
+                          >
+                            {effectiveEstado === 'PRE_CORTE' ? 'PRE-CORTE' : effectiveEstado}
+                          </Badge>
+                        </td>
+
+                        <td className="py-3 px-4 align-top text-right">
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            {row.supply && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                title="Historial de titulares y medidor"
+                                onClick={() => setHistoryRow(row)}
+                              >
+                                <History className="w-4 h-4" />
+                              </Button>
+                            )}
+
+                            {!readOnly && (
+                              <>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  title="Editar cliente / suministro"
+                                  onClick={() => setEditingRow(row)}
+                                >
+                                  <Edit3 className="w-4 h-4 text-blue-400" />
+                                </Button>
+
+                                {row.supply && effectiveEstado === 'CORTADO' && (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    title="Reactivar servicio cortado (requiere deuda cero)"
+                                    onClick={() => void handleReactivate(row)}
+                                  >
+                                    <Power className="w-4 h-4 text-emerald-400" />
+                                  </Button>
+                                )}
+
+                                {row.supply && !isSocio && (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    title="Convertir a Socio"
+                                    onClick={() => void handleConvertToSocio(row)}
+                                  >
+                                    <Award className="w-4 h-4 text-emerald-400" />
+                                  </Button>
+                                )}
+
+                                {row.supply && (
+                                  <>
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="sm"
+                                      title="Cambiar Medidor"
+                                      onClick={() => setMeterRow(row)}
+                                    >
+                                      <Gauge className="w-4 h-4 text-amber-400" />
+                                    </Button>
+
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="sm"
+                                      title="Transferir titularidad del suministro"
+                                      onClick={() => setTransferRow(row)}
+                                    >
+                                      <ArrowRightLeft className="w-4 h-4 text-purple-400" />
+                                    </Button>
+                                  </>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
-          </div>
-        </div>
-      )}
 
-      {/* Nueva Venta Modal */}
+            {/* Cursor / Filtered Pagination Footer (25 per page) */}
+            <div className="px-4 py-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
+              {hasActiveFilters ? (
+                <>
+                  <span>
+                    Mostrando{' '}
+                    <strong className="text-slate-200">
+                      {(filteredPage - 1) * PAGE_SIZE + 1}
+                    </strong>{' '}
+                    a{' '}
+                    <strong className="text-slate-200">
+                      {Math.min(filteredPage * PAGE_SIZE, filteredRows.length)}
+                    </strong>{' '}
+                    de <strong className="text-slate-200">{filteredRows.length}</strong> resultados
+                    (25 por página)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={filteredPage <= 1}
+                      onClick={() => setFilteredPage((p) => Math.max(1, p - 1))}
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                      <span>Anterior</span>
+                    </Button>
+                    <span className="px-2 font-mono text-slate-200">
+                      Página {filteredPage} de {totalFilteredPages}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={filteredPage >= totalFilteredPages}
+                      onClick={() => setFilteredPage((p) => Math.min(totalFilteredPages, p + 1))}
+                    >
+                      <span>Siguiente</span>
+                      <ChevronRight className="w-4 h-4" />
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <span>
+                    Paginación por cursores Firestore · Página{' '}
+                    <strong className="text-slate-200">{pageIndex + 1}</strong> · {PAGE_SIZE}{' '}
+                    clientes por página
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={pageIndex === 0}
+                      onClick={handlePrevCursorPage}
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                      <span>Anterior</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={!hasMoreCursor}
+                      onClick={handleNextCursorPage}
+                    >
+                      <span>Siguiente</span>
+                      <ChevronRight className="w-4 h-4" />
+                    </Button>
+                  </div>
+                </>
+              )}
+            </div>
+          </>
+        )}
+      </Card>
+
+      {/* Modals */}
       <NuevaVentaModal
-        isOpen={isNuevaVentaOpen}
-        onClose={() => setIsNuevaVentaOpen(false)}
+        isOpen={nuevaVentaOpen}
+        onClose={handleCloseNuevaVenta}
+        clients={allClients}
+        supplies={supplies}
+        settings={settings}
+        onSuccess={() => void loadCursorPage(null, 0)}
       />
 
-      {/* Grouped Notifications Summary Modal for Bulk Import */}
-      <ImportSummaryModal
-        isOpen={importSummary.isOpen}
-        onClose={() => setImportSummary(prev => ({ ...prev, isOpen: false }))}
-        totalRecords={importSummary.totalRecords}
-        successCount={importSummary.successCount}
-        errorCount={importSummary.errorCount}
-        skippedCount={importSummary.skippedCount}
-        errors={importSummary.errors}
-        title="Resumen de Importación Masiva de Clientes"
+      <ClientEditModal
+        isOpen={Boolean(editingRow)}
+        onClose={() => setEditingRow(null)}
+        client={editingRow?.client ?? null}
+        supply={editingRow?.supply ?? null}
+      />
+
+      <TransferSupplyModal
+        isOpen={Boolean(transferRow)}
+        onClose={() => setTransferRow(null)}
+        supply={transferRow?.supply ?? null}
+        currentClient={transferRow?.client ?? null}
+        allClients={allClients}
+      />
+
+      <MeterReplaceModal
+        isOpen={Boolean(meterRow)}
+        onClose={() => setMeterRow(null)}
+        supply={meterRow?.supply ?? null}
+        currentMeter={meterRow?.meter ?? null}
+      />
+
+      <SupplyHistoryModal
+        isOpen={Boolean(historyRow)}
+        onClose={() => setHistoryRow(null)}
+        supply={historyRow?.supply ?? null}
+        currentMeter={historyRow?.meter ?? null}
+      />
+
+      <ClientsExcelImportModal
+        isOpen={importModalOpen}
+        onClose={() => setImportModalOpen(false)}
+        existingClients={allClients}
+        existingSupplies={supplies}
+        existingMeters={medidores}
       />
     </div>
   );

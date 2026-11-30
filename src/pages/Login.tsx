@@ -1,148 +1,157 @@
-import React, { useState, useEffect } from 'react';
-import { Zap } from 'lucide-react';
-import { useAppContext } from '../store/AppContext';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import bcrypt from 'bcryptjs';
+import { Eye, EyeOff, Lock, Mail, ShieldAlert, Zap } from 'lucide-react';
+import { useAuth } from '../contexts/AuthContext';
+import { getDefaultRouteForRole } from '../config/permissions';
+import { Button } from '../components/ui';
 
 export default function Login() {
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const { user, loadingAuth, login, admins } = useAppContext();
+  const [showPassword, setShowPassword] = useState(false);
+  const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const { user, userRole, loadingAuth, mustChangePassword, loginWithEmail, getLockoutStatus } =
+    useAuth();
   const navigate = useNavigate();
 
+  const lockout = getLockoutStatus(email);
+
   useEffect(() => {
-    if (user && !loadingAuth) {
-      navigate('/');
+    if (!loadingAuth && user && userRole) {
+      if (mustChangePassword) {
+        navigate('/cambiar-contrasena', { replace: true });
+      } else {
+        navigate(getDefaultRouteForRole(userRole), { replace: true });
+      }
     }
-  }, [user, loadingAuth, navigate]);
+  }, [user, userRole, loadingAuth, mustChangePassword, navigate]);
 
-  const handleEmailLogin = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!email || !password) return;
+    if (!email.trim() || !password) return;
+
+    const currentLockout = getLockoutStatus(email);
+    if (currentLockout.isLocked) {
+      setError(
+        `Acceso bloqueado temporalmente por seguridad. Intente nuevamente en ${currentLockout.remainingMinutes} minuto(s).`
+      );
+      return;
+    }
+
     try {
-      setLoading(true);
+      setSubmitting(true);
       setError('');
-      
-      const emailLower = email.toLowerCase();
-      const loginAttemptsStr = localStorage.getItem('erp_login_attempts') || '{}';
-      const loginAttempts = JSON.parse(loginAttemptsStr);
-      
-      const userAttemptInfo = loginAttempts[emailLower] || { count: 0, lockedUntil: null };
-      
-      if (userAttemptInfo.lockedUntil && Date.now() < userAttemptInfo.lockedUntil) {
-        const remainingMinutes = Math.ceil((userAttemptInfo.lockedUntil - Date.now()) / 60000);
-        setError(`Cuenta bloqueada temporalmente por demasiados intentos fallidos. Intente nuevamente en ${remainingMinutes} minuto(s).`);
-        setLoading(false);
-        return;
-      }
-      
-      // Check real-time configuration from Firestore with local storage as a fallback
-      const storedData = JSON.parse(localStorage.getItem('erp_data') || '{"admins":[]}');
-      const adminsList = (admins && admins.length > 0) ? admins : (storedData.admins || []);
-      const userMatched = adminsList.find((a: any) => {
-        const isEmailMatch = a.username?.toLowerCase() === emailLower || a.email?.toLowerCase() === emailLower;
-        if (!isEmailMatch) return false;
-        
-        try {
-          return bcrypt.compareSync(password, a.password);
-        } catch (e) {
-          return false;
-        }
-      });
-
-      if (userMatched) {
-        if (userMatched.estado === 'INACTIVO') {
-          setError('El usuario se encuentra inactivo. Consulte con un administrador.');
-          setLoading(false);
-          return;
-        }
-        
-        // Reset attempts on successful log in
-        loginAttempts[emailLower] = { count: 0, lockedUntil: null };
-        localStorage.setItem('erp_login_attempts', JSON.stringify(loginAttempts));
-        
-        // Log in with matched user using email or username
-        login(userMatched.email || userMatched.username);
-        return;
-      }
-
-      // Handle failed attempt
-      userAttemptInfo.count = (userAttemptInfo.count || 0) + 1;
-      let errorMsg = 'Credenciales incorrectas.';
-      
-      if (userAttemptInfo.count >= 5) {
-        userAttemptInfo.lockedUntil = Date.now() + 15 * 60 * 1000; // Lock for 15 minutes
-        errorMsg = 'Cuenta bloqueada temporalmente por demasiados intentos fallidos. Intente nuevamente en 15 minutos.';
-      } else if (userAttemptInfo.count >= 3) {
-        errorMsg = `Credenciales incorrectas. Le quedan ${5 - userAttemptInfo.count} intentos antes de ser bloqueado.`;
-      }
-      
-      loginAttempts[emailLower] = userAttemptInfo;
-      localStorage.setItem('erp_login_attempts', JSON.stringify(loginAttempts));
-
-      setError(errorMsg);
-      setLoading(false);
-    } catch (err: any) {
-      console.error("Login attempt failed:", err);
-      setError('Credenciales incorrectas o error al iniciar sesión.');
-      setLoading(false);
+      await loginWithEmail(email, password);
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Credenciales inválidas. Verifique su correo y contraseña.'
+      );
+    } finally {
+      setSubmitting(false);
     }
   };
 
   return (
-    <div className="min-h-screen bg-slate-900 flex flex-col justify-center py-12 sm:px-6 lg:px-8">
-      <div className="sm:mx-auto sm:w-full sm:max-w-md">
-        <div className="flex justify-center">
-          <div className="bg-blue-600 p-3 rounded-lg shadow-lg">
-            <Zap className="h-10 w-10 text-white" />
-          </div>
+    <div className="min-h-screen bg-[#0B0E14] flex flex-col justify-center px-4 py-12 sm:px-6 lg:px-8">
+      <div className="sm:mx-auto sm:w-full sm:max-w-md text-center space-y-3">
+        <div className="mx-auto w-12 h-12 rounded-xl bg-[#3B82F6] flex items-center justify-center shadow-lg shadow-blue-950/50">
+          <Zap className="h-6 w-6 text-white" />
         </div>
-        <h2 className="mt-6 text-center text-3xl font-extrabold text-slate-100">
-          MiniHydro Paccha
-        </h2>
-        <p className="mt-2 text-center text-sm text-slate-400">
-          Gestión de Central Hidroeléctrica (Modo Local)
+        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-100">
+          MiniHydro PACCHA
+        </h1>
+        <p className="text-sm text-slate-400">
+          Sistema ERP Comunal · Autenticación con Firebase
         </p>
       </div>
 
       <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
-        <div className="bg-[#0B0E14] py-8 px-4 shadow sm:rounded-lg sm:px-10 border border-slate-800">
-          <form className="space-y-6" onSubmit={handleEmailLogin}>
-            <div>
-              <label className="block text-sm font-medium text-slate-300">Usuario o Correo Electrónico</label>
-              <input
-                type="text"
-                required
-                value={email}
-                onChange={e => setEmail(e.target.value)}
-                className="mt-1 block w-full border border-slate-700 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm bg-[#0B0E14] text-slate-100"
-              />
+        <div className="glass-card p-6 sm:p-8 shadow-2xl space-y-6">
+          {lockout.isLocked && (
+            <div className="rounded-lg bg-[#EF4444]/10 border border-[#EF4444]/30 p-3.5 flex items-start gap-3 text-sm text-red-300">
+              <ShieldAlert className="w-5 h-5 text-[#EF4444] shrink-0 mt-0.5" />
+              <div>
+                <p className="font-semibold text-red-200">Cuenta bloqueada temporalmente</p>
+                <p className="text-xs text-red-300/90 mt-0.5">
+                  Demasiados intentos fallidos. Podrá reintentar en {lockout.remainingMinutes}{' '}
+                  minuto(s).
+                </p>
+              </div>
             </div>
-            <div>
-              <label className="block text-sm font-medium text-slate-300">Contraseña</label>
-              <input
-                type="password"
-                required
-                value={password}
-                onChange={e => setPassword(e.target.value)}
-                className="mt-1 block w-full border border-slate-700 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm bg-[#0B0E14] text-slate-100"
-              />
+          )}
+
+          <form className="space-y-5" onSubmit={handleSubmit} noValidate>
+            <div className="space-y-1.5">
+              <label htmlFor="login-email" className="block text-sm font-medium text-slate-300">
+                Correo electrónico
+              </label>
+              <div className="relative">
+                <Mail className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="login-email"
+                  type="email"
+                  autoComplete="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="usuario@paccha.org"
+                  className="w-full rounded-lg border border-slate-700 bg-[#0B0E14] pl-10 pr-3 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[#3B82F6] focus:border-transparent"
+                />
+              </div>
             </div>
-            <button
-              type="submit"
-              disabled={loading || !email || !password}
-              className="w-full flex justify-center py-3 px-4 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:opacity-50"
-            >
-              {loading ? 'Iniciando sesión...' : 'Ingresar'}
-            </button>
+
+            <div className="space-y-1.5">
+              <label htmlFor="login-password" className="block text-sm font-medium text-slate-300">
+                Contraseña
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="login-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••••"
+                  className="w-full rounded-lg border border-slate-700 bg-[#0B0E14] pl-10 pr-10 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[#3B82F6] focus:border-transparent"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                  aria-label={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
             {error && (
-              <div className="text-red-500 text-sm text-center bg-red-900/20 p-3 rounded">
+              <div
+                className="rounded-lg bg-[#EF4444]/10 border border-[#EF4444]/30 px-3.5 py-2.5 text-sm text-red-300"
+                role="alert"
+              >
                 {error}
               </div>
             )}
+
+            <Button
+              type="submit"
+              disabled={submitting || !email.trim() || !password || lockout.isLocked}
+              className="w-full py-2.5"
+            >
+              {submitting ? 'Verificando acceso...' : 'Iniciar sesión'}
+            </Button>
           </form>
+
+          <div className="pt-4 border-t border-slate-800 text-xs text-slate-500 text-center">
+            Sesión protegida · Cierre automático tras 30 minutos de inactividad
+          </div>
         </div>
       </div>
     </div>

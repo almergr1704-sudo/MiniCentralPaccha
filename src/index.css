@@ -1,32 +1,36 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
-}
-
-body {
-  background-color: #0B0E14;
-  color: #E2E8F0;
-  font-family: var(--font-sans);
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
 @layer base {
-  input, select, textarea {
-    @apply bg-[#0B0E14] text-slate-100 border-slate-700;
+  body {
+    background-color: #0B0E14;
+    color: #F1F5F9;
+    font-family: var(--font-sans);
+  }
+
+  input,
+  select,
+  textarea {
+    background-color: #0B0E14;
+    color: #F1F5F9;
+    border-color: #334155;
   }
 }
 
 @layer utilities {
   .glass-card {
-    background: rgba(30, 41, 59, 0.7) !important;
-    border: 1px solid rgba(255, 255, 255, 0.05) !important;
-    border-radius: 12px !important;
+    background: rgba(15, 23, 42, 0.78);
+    border: 1px solid rgba(51, 65, 85, 0.65);
+    border-radius: 12px;
+    backdrop-filter: blur(12px);
   }
-  
-  .metric-label {
-    font-size: 0.75rem;
-    color: #94A3B8;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
   }
 }

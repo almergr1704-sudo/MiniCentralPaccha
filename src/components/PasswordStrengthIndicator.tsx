@@ -1,101 +1,118 @@
 import React from 'react';
-import { Shield, ShieldAlert, ShieldCheck, Info } from 'lucide-react';
+import { Check, X } from 'lucide-react';
 
-export function evaluatePasswordStrength(password: string): {
+export interface PasswordEvaluation {
   score: number;
+  maxScore: number;
+  isValid: boolean;
   label: string;
-  color: string;
-  recommendations: string[];
-} {
-  let score = 0;
-  const recommendations: string[] = [];
+  barColor: string;
+  textColor: string;
+  checks: {
+    minLength: boolean;
+    hasUppercase: boolean;
+    hasNumber: boolean;
+    hasSymbol: boolean;
+  };
+}
 
-  if (!password) {
-    return { score: 0, label: 'Ninguna', color: 'bg-slate-700', recommendations: [] };
-  }
+export function evaluatePasswordStrength(password: string): PasswordEvaluation {
+  const checks = {
+    minLength: password.length >= 10,
+    hasUppercase: /[A-Z]/.test(password),
+    hasNumber: /[0-9]/.test(password),
+    hasSymbol: /[^A-Za-z0-9]/.test(password),
+  };
 
-  // Length check
-  if (password.length >= 8) {
-    score += 1;
-  } else {
-    recommendations.push('Usa al menos 8 caracteres mínimos.');
-  }
+  const score =
+    (checks.minLength ? 1 : 0) +
+    (checks.hasUppercase ? 1 : 0) +
+    (checks.hasNumber ? 1 : 0) +
+    (checks.hasSymbol ? 1 : 0);
 
-  // Cases check
-  if (/[A-Z]/.test(password) && /[a-z]/.test(password)) {
-    score += 1;
-  } else {
-    recommendations.push('Combina letras mayúsculas y minúsculas.');
-  }
+  const isValid =
+    checks.minLength && checks.hasUppercase && checks.hasNumber && checks.hasSymbol;
 
-  // Numbers check
-  if (/[0-9]/.test(password)) {
-    score += 1;
-  } else {
-    recommendations.push('Incluye al menos un número numérico.');
-  }
-
-  // Special chars check
-  if (/[^A-Za-z0-9]/.test(password)) {
-    score += 1;
-  } else {
-    recommendations.push('Usa caracteres especiales (ej. !@#$%).');
-  }
-
-  let label = 'Débil';
-  let color = 'bg-red-500';
+  let label = 'Muy débil';
+  let barColor = 'bg-red-500';
+  let textColor = 'text-red-400';
 
   if (score === 2) {
-    label = 'Media';
-    color = 'bg-yellow-500';
+    label = 'Insuficiente';
+    barColor = 'bg-amber-500';
+    textColor = 'text-amber-400';
   } else if (score === 3) {
-    label = 'Segura';
-    color = 'bg-blue-500';
+    label = 'Casi lista';
+    barColor = 'bg-blue-500';
+    textColor = 'text-blue-400';
   } else if (score === 4) {
-    label = 'Muy segura';
-    color = 'bg-emerald-500';
+    label = 'Segura';
+    barColor = 'bg-emerald-500';
+    textColor = 'text-emerald-400';
   }
 
-  return { score, label, color, recommendations };
+  return {
+    score,
+    maxScore: 4,
+    isValid,
+    label,
+    barColor,
+    textColor,
+    checks,
+  };
 }
 
-interface Props {
-  password?: string;
+export function PasswordStrengthIndicator({
+  passwordStr,
+  className = '',
+}: {
+  passwordStr: string;
   className?: string;
-}
+}) {
+  const evaluation = evaluatePasswordStrength(passwordStr);
 
-export function PasswordStrengthIndicator({ passwordStr, className = '' }: { passwordStr: string, className?: string }) {
-  if (!passwordStr) return null;
-  
-  const { score, label, color, recommendations } = evaluatePasswordStrength(passwordStr);
-  
+  if (!passwordStr) {
+    return null;
+  }
+
+  const requirements = [
+    { ok: evaluation.checks.minLength, text: 'Mínimo 10 caracteres' },
+    { ok: evaluation.checks.hasUppercase, text: 'Al menos una letra mayúscula (A-Z)' },
+    { ok: evaluation.checks.hasNumber, text: 'Al menos un número (0-9)' },
+    { ok: evaluation.checks.hasSymbol, text: 'Al menos un símbolo especial (!@#$%...)' },
+  ];
+
   return (
-    <div className={`mt-2 ${className}`}>
-      <div className="flex items-center justify-between mb-1">
-        <span className="text-xs font-medium text-slate-400">Seguridad de la contraseña:</span>
-        <span className={`text-xs font-medium px-2 py-0.5 rounded-full ${
-          score <= 1 ? 'bg-red-500/10 text-red-500' : 
-          score === 2 ? 'bg-yellow-500/10 text-yellow-500' : 
-          score === 3 ? 'bg-blue-500/10 text-blue-500' : 
-          'bg-emerald-500/10 text-emerald-500'
-        }`}>
-          {label}
-        </span>
+    <div className={`space-y-2.5 ${className}`}>
+      <div className="flex items-center justify-between text-xs">
+        <span className="text-slate-400">Fortaleza de contraseña</span>
+        <span className={`font-semibold ${evaluation.textColor}`}>{evaluation.label}</span>
       </div>
-      <div className="w-full bg-slate-800 rounded-full h-1.5 mb-2 overflow-hidden flex">
-        <div className={`h-1.5 transition-all duration-300 ${color}`} style={{ width: `${(Math.max(1, score) / 4) * 100}%` }}></div>
+
+      <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+        <div
+          className={`h-full transition-all duration-200 ${evaluation.barColor}`}
+          style={{ width: `${(Math.max(1, evaluation.score) / evaluation.maxScore) * 100}%` }}
+        />
       </div>
-      
-      {recommendations.length > 0 && (
-        <div className="bg-slate-800/50 rounded p-2 text-xs text-slate-400 space-y-1">
-          <p className="flex items-center text-slate-300 font-medium mb-1"><Info className="w-3 h-3 mr-1" /> Recomendaciones:</p>
-          <ul className="list-disc pl-4 space-y-0.5">
-            {recommendations.map((rec, i) => (
-              <li key={i}>{rec}</li>
-            ))}
-          </ul>
-        </div>
-      )}
+
+      <ul className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1 text-xs">
+        {requirements.map((item) => (
+          <li
+            key={item.text}
+            className={`flex items-center gap-1.5 ${
+              item.ok ? 'text-emerald-400' : 'text-slate-400'
+            }`}
+          >
+            {item.ok ? (
+              <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            ) : (
+              <X className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            )}
+            <span>{item.text}</span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

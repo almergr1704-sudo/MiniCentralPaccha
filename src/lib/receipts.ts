@@ -1,607 +1,468 @@
-import { jsPDF } from 'jspdf';
-import { Transaction, Client, PagoSueldo } from '../store/types';
+import type jsPDFType from 'jspdf';
+import { formatCurrency } from './utils';
+import { formatLimaDateTime, formatLimaMonthLabel } from './timezone';
+import { sanitizeExportCell } from './exportUtils';
 
-/**
- * Generates and downloads a standardized payment receipt in 80mm ticket format.
- * Applied for:
- * - Venta de nuevos suministros
- * - Transferencia de titularidad de suministros
- * - Cuotas de socio
- * - Derechos de conexión
- * - Reconexiones
- * - Multas y penalidades
- * - Aportes extraordinarios
- * - Pagos administrativos
- * - Certificados y constancias
- * - Otros conceptos de cobranza
- */
-export function generateGeneralPaymentReceiptPDF(transaction: Transaction, client: Client | undefined, supplyAddress?: string): boolean {
-  try {
-    // Ticket format width 80mm, with dynamic length or a tall 175mm default to fit details & QR
-    const doc = new jsPDF({
-      unit: 'mm',
-      format: [80, 175]
-    });
-
-    const centerX = 40;
-    const isEgreso = transaction.tipo === 'EGRESO';
-
-    // --- ENCABEZADO INSTITUCIONAL UNIFORME ---
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(12);
-    doc.text(isEgreso ? 'COMPROBANTE DE EGRESO' : 'COMPROBANTE DE PAGO', centerX, 12, { align: 'center' });
-    
-    doc.setFontSize(9);
-    doc.text('Mini Central Hidroeléctrica Paccha', centerX, 17, { align: 'center' });
-    
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8);
-    doc.text('Servicio de Energía Eléctrica Autogestionado', centerX, 21, { align: 'center' });
-    doc.text('Asoc. de Usuarios de la Microcuenca Paccha', centerX, 25, { align: 'center' });
-    doc.text('Chota, Cajamarca - RUC: 20608945231', centerX, 29, { align: 'center' });
-    
-    // Separator line
-    doc.setLineWidth(0.2);
-    doc.setDrawColor(100, 116, 139);
-    doc.line(5, 32, 75, 32);
-    
-    // --- DATOS DEL COMPROBANTE ---
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8);
-    doc.text('DATOS DE LA OPERACIÓN:', 5, 36);
-    
-    doc.setFont('helvetica', 'normal');
-    const compNo = transaction.comprobante || `B-${transaction.id?.slice(-6).toUpperCase() || Math.random().toString(36).slice(-5).toUpperCase()}`;
-    doc.text(`Nro Comprobante: ${compNo}`, 5, 41);
-    
-    const fechaFormatted = transaction.fecha 
-      ? new Date(transaction.fecha).toLocaleString('es-PE') 
-      : new Date().toLocaleString('es-PE');
-    doc.text(`Fecha Emisión: ${fechaFormatted}`, 5, 46);
-    
-    // Operator/User who recorded this
-    const registradoPor = transaction.createdBy || 'Caja Central';
-    doc.text(`Registrado por: ${registradoPor}`, 5, 51);
-
-    // Payment state
-    doc.setFont('helvetica', 'bold');
-    doc.text('Estado del Pago:', 5, 56);
-    doc.setFont('helvetica', 'bold');
-    doc.setTextColor(16, 185, 129); // Emerald-500 style
-    doc.text(isEgreso ? 'ENTREGADO / EGRESO' : 'PAGADO / CONFORME', 31, 56);
-    doc.setTextColor(0, 0, 0); // Reset color
-    
-    doc.setLineWidth(0.2);
-    doc.line(5, 59, 75, 59);
-
-    // Dynamic concept mapping & table offset calculation
-    let finalInfoStartY = 76;
-
-    // --- DATOS DEL CLIENTE / RECEPTOR ---
-    if (client) {
-      doc.setFont('helvetica', 'bold');
-      doc.text('DATOS DEL CLIENTE:', 5, 63);
-      
-      doc.setFont('helvetica', 'normal');
-      const clientName = `${client.apellidos}, ${client.nombres}`;
-      const clientNameLines = doc.splitTextToSize(clientName, 68);
-      doc.text(clientNameLines, 5, 68);
-      
-      const clientLinesOffset = (clientNameLines.length - 1) * 4;
-      const nextY = 73 + clientLinesOffset;
-      
-      // Modificación RUC: Mostrar RUC si corresponde o es EMPRESA, si no, DNI
-      const isEnterprise = client.tipoPersona === 'EMPRESA' || (client.dni && client.dni.length === 11);
-      if (isEnterprise) {
-        doc.text(`RUC: ${client.dni || '____________________'}`, 5, nextY);
-      } else {
-        doc.text(`DNI: ${client.dni || 'No Registrado'}`, 5, nextY);
-      }
-      
-      const isSocio = client.tipo === 'SOCIO' ? 'Socio (Propietario / Comunitario)' : 'Usuario Regular (No Socio)';
-      doc.text(`Condición: ${isSocio}`, 5, nextY + 4);
-      
-      // Handle Address
-      const addressVal = supplyAddress || client?.direccion || 'Sin dirección registrada';
-      const addressLines = doc.splitTextToSize(`Dirección: ${addressVal}`, 68);
-      doc.text(addressLines, 5, nextY + 8);
-
-      const addressLinesOffset = (addressLines.length - 1) * 4;
-      const supplyY = nextY + 12 + addressLinesOffset;
-
-      // Get the specific supply code associated with this operation
-      let specificSupplyCode: string | undefined = transaction.codigoSuministro;
-
-      // Extract from referencia if we don't have it directly but it's present as a pattern
-      if (!specificSupplyCode && transaction.referencia) {
-        const match = transaction.referencia.match(/SUM-\d+/i);
-        if (match) specificSupplyCode = match[0].toUpperCase();
-      }
-
-      // Extract from descripcion as fallback
-      if (!specificSupplyCode && transaction.descripcion) {
-        const match = transaction.descripcion.match(/SUM-\d+/i);
-        if (match) specificSupplyCode = match[0].toUpperCase();
-      }
-
-      // If it's a supply-related category but we still don't have any specific supply code,
-      // fallback to client's primary supply code (only if client has exactly one supply, otherwise it's ambiguous)
-      if (!specificSupplyCode && (transaction.categoria === 'VENTA_SERVICIO' || transaction.categoria === 'TRANSFERENCIA')) {
-        if (client.codigoSuministro) {
-          specificSupplyCode = client.codigoSuministro;
-        } else if (client.suministros && client.suministros.length === 1) {
-          specificSupplyCode = client.suministros[0];
-        }
-      }
-
-      if (specificSupplyCode) {
-        doc.setFont('helvetica', 'bold');
-        doc.text(`Código Suministro: ${specificSupplyCode}`, 5, supplyY);
-        doc.setFont('helvetica', 'normal');
-        doc.line(5, supplyY + 3, 75, supplyY + 3);
-        finalInfoStartY = supplyY + 8;
-      } else {
-        doc.line(5, supplyY - 1, 75, supplyY - 1);
-        finalInfoStartY = supplyY + 4;
-      }
-    } else {
-      // Destinatario para egresos o público general
-      doc.setFont('helvetica', 'bold');
-      if (isEgreso) {
-        doc.text('DESTINATARIO / RECEPTOR:', 5, 63);
-      } else {
-        doc.text('DATOS DE LA OPERACIÓN:', 5, 63);
-      }
-      
-      doc.setFont('helvetica', 'normal');
-      const recepName = transaction.destinatario || 'Público General / Proveedor';
-      const recepLines = doc.splitTextToSize(recepName, 68);
-      doc.text(recepLines, 5, 68);
-      
-      const linesOffset = (recepLines.length - 1) * 4;
-      const nextY = 73 + linesOffset;
-      
-      // Mostrar RUC con formato limpio
-      doc.text('RUC: ____________________', 5, nextY);
-      doc.line(5, nextY + 3, 75, nextY + 3);
-      finalInfoStartY = nextY + 8;
-    }
-
-    doc.line(5, finalInfoStartY, 75, finalInfoStartY);
-
-    // --- DETALLE DE PAGO / CONCEPTO ---
-    doc.setFont('helvetica', 'bold');
-    doc.text('CONCEPTO / DETALLE:', 5, finalInfoStartY + 4);
-    doc.text('TOTAL', 65, finalInfoStartY + 4);
-    
-    // Categorize
-    const cat = transaction.categoria;
-    const desc = (transaction.descripcion || transaction.referencia || '').toUpperCase();
-    
-    let categoryDisplay = 'OTROS CONCEPTOS DE COBRANZA';
-    
-    if (cat === 'VENTA_SERVICIO') {
-      categoryDisplay = 'VENTA DE NUEVO SUMINISTRO';
-    } else if (cat === 'TRANSFERENCIA' || desc.includes('TRANSFERENCIA') || desc.includes('TITULARIDAD')) {
-      categoryDisplay = 'TRANSFERENCIA DE TITULARIDAD';
-    } else if (cat === 'APORTE') {
-      categoryDisplay = 'CUOTAS DE SOCIO';
-    } else if (desc.includes('DERECHO DE CONEXION') || desc.includes('DERECHOS DE CONEXION') || desc.includes('CONEXION')) {
-      categoryDisplay = 'DERECHOS DE CONEXIÓN';
-    } else if (cat === 'RECONEXION' || desc.includes('RECONEXION')) {
-      categoryDisplay = 'RECONEXIÓN DE SUMINISTRO';
-    } else if (cat === 'MULTA' || desc.includes('MULTA')) {
-      categoryDisplay = 'MULTAS Y PENALIDADES';
-    } else if (cat === 'PAGO_EXTRAORDINARIO' || desc.includes('APORTE EXTRAORDINARIO') || desc.includes('EXTRAORDINARIO')) {
-      categoryDisplay = 'APORTES EXTRAORDINARIOS';
-    } else if (desc.includes('CERTIFICADO') || desc.includes('CONSTANCIA')) {
-      categoryDisplay = 'CERTIFICADOS Y CONSTANCIAS';
-    } else if (desc.includes('ADMINISTRATIVO')) {
-      categoryDisplay = 'PAGOS ADMINISTRATIVOS';
-    } else if (cat === 'CONSUMO') {
-      categoryDisplay = 'CONSUMO DE ENERGÍA';
-    }
-
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8);
-    doc.text(categoryDisplay, 5, finalInfoStartY + 9);
-    
-    doc.setFont('helvetica', 'normal');
-    const cleanDesc = transaction.descripcion || transaction.referencia || 'Pago regular por servicios administrativos';
-    const splitDesc = doc.splitTextToSize(cleanDesc, 56);
-    doc.text(splitDesc, 5, finalInfoStartY + 14);
-    
-    const finalAmountStr = `S/ ${(transaction.monto || 0).toFixed(2)}`;
-    doc.setFont('helvetica', 'bold');
-    doc.text(finalAmountStr, 62, finalInfoStartY + 14);
-    
-    const descHeight = (splitDesc.length - 1) * 4;
-    const finalTableY = finalInfoStartY + 18 + descHeight;
-    
-    doc.line(5, finalTableY, 75, finalTableY);
-    
-    // Total block
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.text(isEgreso ? 'TOTAL ENTREGADO:' : 'TOTAL COBRADO:', 5, finalTableY + 5);
-    doc.text(`S/ ${(transaction.monto || 0).toFixed(2)}`, 62, finalTableY + 5);
-    
-    // --- ESTADO Y DETALLES DEL SISTEMA ERP ---
-    doc.setFontSize(7);
-    doc.setFont('helvetica', 'normal');
-    doc.text(isEgreso ? '* Este comprobante de egreso es conforme gracias a la autogestión.' : '* Este recibo es conforme gracias a la autogestión de la comunidad.', 5, finalTableY + 11);
-    
-    // Draw an elegant vector simulated QR code
-    const qrX = centerX - 12;
-    const qrY = finalTableY + 14;
-    const qrSize = 24;
-    
-    // Draw outer boundary and standard alignment corners for genuine look
-    doc.setDrawColor(30, 41, 59);
-    doc.setLineWidth(0.4);
-    doc.rect(qrX, qrY, qrSize, qrSize);
-    
-    // Draw QR finders
-    doc.setFillColor(0, 0, 0);
-    // Top-left
-    doc.rect(qrX + 1, qrY + 1, 6, 6);
-    doc.setFillColor(255, 255, 255);
-    doc.rect(qrX + 2, qrY + 2, 4, 4);
-    doc.setFillColor(0, 0, 0);
-    doc.rect(qrX + 3, qrY + 3, 2, 2);
-
-    // Top-right
-    doc.rect(qrX + qrSize - 7, qrY + 1, 6, 6);
-    doc.setFillColor(255, 255, 255);
-    doc.rect(qrX + qrSize - 6, qrY + 2, 4, 4);
-    doc.setFillColor(0, 0, 0);
-    doc.rect(qrX + qrSize - 5, qrY + 3, 2, 2);
-
-    // Bottom-left
-    doc.rect(qrX + 1, qrY + qrSize - 7, 6, 6);
-    doc.setFillColor(255, 255, 255);
-    doc.rect(qrX + 2, qrY + qrSize - 6, 4, 4);
-    doc.setFillColor(0, 0, 0);
-    doc.rect(qrX + 3, qrY + qrSize - 5, 2, 2);
-    
-    // Draw randomly styled code lines to realistically stand in for pixels
-    doc.rect(qrX + 9, qrY + 2, 2, 1, 'F');
-    doc.rect(qrX + 13, qrY + 3, 1, 2, 'F');
-    doc.rect(qrX + 11, qrY + 6, 2, 1, 'F');
-    doc.rect(qrX + 8, qrY + 10, 3, 1, 'F');
-    doc.rect(qrX + 14, qrY + 9, 2, 2, 'F');
-    doc.rect(qrX + 9, qrY + 14, 1, 3, 'F');
-    doc.rect(qrX + 12, qrY + 13, 3, 1, 'F');
-    doc.rect(qrX + 18, qrY + 10, 1, 4, 'F');
-    doc.rect(qrX + 16, qrY + 16, 4, 2, 'F');
-    doc.rect(qrX + 8, qrY + 19, 2, 1, 'F');
-    doc.rect(qrX + 12, qrY + 21, 3, 1, 'F');
-    doc.rect(qrX + 18, qrY + 20, 2, 2, 'F');
-    doc.rect(qrX + 5, qrY + 11, 1, 1, 'F');
-    doc.rect(qrX + 21, qrY + 5, 1, 2, 'F');
-    doc.rect(qrX + 2, qrY + 9, 2, 1, 'F');
-
-    // Footers
-    doc.setFontSize(7);
-    doc.setFont('helvetica', 'italic');
-    doc.text('¡Gracias por apoyar el mantenimiento de la central!', centerX, qrY + qrSize + 5, { align: 'center' });
-    doc.setFont('helvetica', 'normal');
-    doc.text('MiniCentral Hidroeléctrica Paccha ERP - Sistema de Impresión', centerX, qrY + qrSize + 9, { align: 'center' });
-
-    doc.save(`Comprobante_Pago_${compNo}.pdf`);
-    return true;
-  } catch (error) {
-    console.error('Error generating general unified receipt:', error);
-    return false;
-  }
+function safeText(v: unknown): string {
+  return String(sanitizeExportCell(v ?? '—'));
 }
 
-export function generatePayrollReceiptPDF(payment: PagoSueldo): boolean {
-  try {
-    const doc = new jsPDF({
-      unit: 'mm',
-      format: [80, 165]
-    });
-
-    const centerX = 40;
-
-    // --- ENCABEZADO INSTITUCIONAL UNIFORME ---
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(11);
-    doc.text('BOLETA DE PAGO DE SUELDO', centerX, 12, { align: 'center' });
-    
-    doc.setFontSize(9);
-    doc.text('Mini Central Hidroeléctrica Paccha', centerX, 17, { align: 'center' });
-    
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8);
-    doc.text('Servicio de Energía Eléctrica Autogestionado', centerX, 21, { align: 'center' });
-    doc.text('Asoc. de Usuarios de la Microcuenca Paccha', centerX, 25, { align: 'center' });
-    doc.text('Chota, Cajamarca - RUC: 20608945231', centerX, 29, { align: 'center' });
-    
-    // Separator line
-    doc.setLineWidth(0.2);
-    doc.setDrawColor(100, 116, 139);
-    doc.line(5, 32, 75, 32);
-    
-    // --- DATOS DEL COMPROBANTE ---
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8);
-    doc.text('DATOS DE LA OPERACIÓN:', 5, 36);
-    
-    doc.setFont('helvetica', 'normal');
-    doc.text(`Nro Recibo Planilla: ${payment.comprobante}`, 5, 41);
-    
-    const fechaFormatted = payment.fechaPago 
-      ? new Date(payment.fechaPago).toLocaleString('es-PE') 
-      : new Date().toLocaleString('es-PE');
-    doc.text(`Fecha Emisión: ${fechaFormatted}`, 5, 46);
-    
-    const registradoPor = payment.createdBy || 'Caja Central';
-    doc.text(`Registrado por: ${registradoPor}`, 5, 51);
-
-    // Payment state
-    doc.setFont('helvetica', 'bold');
-    doc.text('Estado del Pago:', 5, 56);
-    doc.setTextColor(16, 185, 129); // Emerald-500 style
-    doc.text('PAGADO / CONFORME', 31, 56);
-    doc.setTextColor(0, 0, 0); // Reset color
-    
-    doc.setLineWidth(0.2);
-    doc.line(5, 59, 75, 59);
-
-    // --- DATOS DEL TRABAJADOR ---
-    doc.setFont('helvetica', 'bold');
-    doc.text('DATOS DEL TRABAJADOR:', 5, 63);
-    
-    doc.setFont('helvetica', 'normal');
-    const workerName = payment.trabajadorNombreCompleto;
-    const workerLines = doc.splitTextToSize(workerName, 68);
-    doc.text(workerLines, 5, 68);
-    
-    const workerLinesOffset = (workerLines.length - 1) * 4;
-    const nextY = 73 + workerLinesOffset;
-    
-    doc.text(`DNI: ${payment.trabajadorDni}`, 5, nextY);
-    doc.text(`Cargo / Puesto: ${payment.trabajadorCargo}`, 5, nextY + 4);
-
-    // Format billing month
-    const [year, month] = payment.mesPagado.split('-');
-    const monthNames = [
-      'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
-      'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'
-    ];
-    const monthName = monthNames[parseInt(month, 10) - 1] || month;
-    doc.setFont('helvetica', 'bold');
-    doc.text(`Mes Remunerado: ${monthName} / ${year}`, 5, nextY + 8);
-    doc.setFont('helvetica', 'normal');
-
-    doc.line(5, nextY + 11, 75, nextY + 11);
-
-    const finalInfoStartY = nextY + 11;
-
-    // --- DETALLE DE PAGO / CONCEPTO ---
-    doc.setFont('helvetica', 'bold');
-    doc.text('CONCEPTO / DETALLE:', 5, finalInfoStartY + 4);
-    doc.text('TOTAL', 65, finalInfoStartY + 4);
-
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8);
-    doc.text('PAGO DE REMUNERACIÓN', 5, finalInfoStartY + 9);
-    
-    doc.setFont('helvetica', 'normal');
-    const cleanDesc = payment.observaciones || `Sueldo básico correspondiente al mes de ${monthName} ${year}`;
-    const splitDesc = doc.splitTextToSize(cleanDesc, 56);
-    doc.text(splitDesc, 5, finalInfoStartY + 14);
-    
-    const finalAmountStr = `S/ ${(payment.monto || 0).toFixed(2)}`;
-    doc.setFont('helvetica', 'bold');
-    doc.text(finalAmountStr, 62, finalInfoStartY + 14);
-    
-    const descHeight = (splitDesc.length - 1) * 4;
-    const finalTableY = finalInfoStartY + 18 + descHeight;
-    
-    doc.line(5, finalTableY, 75, finalTableY);
-    
-    // Total block
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.text('TOTAL DEVENGO:', 5, finalTableY + 5);
-    doc.text(`S/ ${(payment.monto || 0).toFixed(2)}`, 62, finalTableY + 5);
-    
-    // --- ESTADO Y DETALLES DEL SISTEMA ERP ---
-    doc.setFontSize(7);
-    doc.setFont('helvetica', 'normal');
-    doc.text('* Boleta electrónica provista por el módulo de planillas.', 5, finalTableY + 11);
-    
-    // Draw an elegant vector simulated QR code
-    const qrX = centerX - 11;
-    const qrY = finalTableY + 14;
-    const qrSize = 22;
-    
-    // Draw outer boundary and standard alignment corners for genuine look
-    doc.setDrawColor(30, 41, 59);
-    doc.setLineWidth(0.4);
-    doc.rect(qrX, qrY, qrSize, qrSize);
-    
-    // Draw QR finders
-    // Footers
-    doc.setFontSize(7);
-    doc.setFont('helvetica', 'italic');
-    doc.text('¡Gracias por su valioso servicio para la comunidad!', centerX, qrY + qrSize + 5, { align: 'center' });
-    doc.setFont('helvetica', 'normal');
-    doc.text('MiniCentral Hidroeléctrica Paccha ERP - Planillas', centerX, qrY + qrSize + 9, { align: 'center' });
-
-    doc.save(`Boleta_Pago_${payment.comprobante}.pdf`);
-    return true;
-  } catch (error) {
-    console.error('Error generating payroll paycheck print:', error);
-    return false;
-  }
+async function loadPdfLibs() {
+  const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable'),
+  ]);
+  return { jsPDF, autoTable };
 }
 
-/**
- * Generates and downloads a consumption receipt in a narrow 80mm ticket format.
- */
-export function generateConsumptionTicketPDF(
-  cons: any,
-  client: Client,
-  settings: any,
-  debtInfo: any,
-  supplyAddress?: string
-): boolean {
-  try {
-    const doc = new jsPDF({
-      unit: 'mm',
-      format: [80, 195]
-    });
-
-    const centerX = 40;
-
-    // --- ENCABEZADO INSTITUCIONAL ---
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(11);
-    doc.text('RECIBO DE CONSUMO DE ENERGÍA', centerX, 12, { align: 'center' });
-    
-    doc.setFontSize(9);
-    doc.text('Mini Central Hidroeléctrica Paccha', centerX, 17, { align: 'center' });
-    
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8);
-    doc.text('Asoc. de Usuarios de la Microcuenca Paccha', centerX, 21, { align: 'center' });
-    doc.text('RUC: 20608945231', centerX, 25, { align: 'center' });
-    
-    // Separator
-    doc.setLineWidth(0.2);
-    doc.setDrawColor(100, 116, 139);
-    doc.line(5, 28, 75, 28);
-    
-    // --- DATOS DEL COMPROBANTE ---
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8);
-    doc.text('DATOS DEL RECIBO:', 5, 32);
-    
-    doc.setFont('helvetica', 'normal');
-    const [yearPart, monthPart] = cons.mes.split('-');
-    const displayReciboNo = cons.reciboNo || `REC-${yearPart}-${monthPart}-${cons.id.slice(-4).toUpperCase()}`;
-    doc.text(`Recibo Nro: ${displayReciboNo}`, 5, 37);
-    doc.text(`Suministro: ${cons.codigoSuministro || client.codigoSuministro}`, 5, 42);
-    doc.text(`Periodo: ${cons.mes}`, 5, 47);
-    
-    const fechaFormatted = cons.fechaLectura 
-      ? new Date(cons.fechaLectura).toLocaleDateString('es-PE') 
-      : new Date().toLocaleDateString('es-PE');
-    doc.text(`Fecha Lectura: ${fechaFormatted}`, 5, 52);
-    
-    doc.line(5, 55, 75, 55);
-
-    // --- DATOS DEL CLIENTE ---
-    doc.setFont('helvetica', 'bold');
-    doc.text('DATOS DEL CLIENTE:', 5, 59);
-    doc.setFont('helvetica', 'normal');
-    const titularName = `${client.apellidos}, ${client.nombres}`;
-    const nameLines = doc.splitTextToSize(titularName, 68);
-    doc.text(nameLines, 5, 64);
-    
-    const nameOffset = (nameLines.length - 1) * 4;
-    const yAfterName = 69 + nameOffset;
-    
-    doc.text(`DNI: ${client.dni || 'No Registrado'}`, 5, yAfterName);
-    
-    const addressVal = supplyAddress || client.direccion || 'Sin dirección';
-    const addressLines = doc.splitTextToSize(`Dirección: ${addressVal}`, 68);
-    doc.text(addressLines, 5, yAfterName + 5);
-    
-    const addressOffset = (addressLines.length - 1) * 4;
-    const yAfterAddress = yAfterName + 10 + addressOffset;
-    
-    doc.line(5, yAfterAddress, 75, yAfterAddress);
-
-    // --- CONSUMO ---
-    doc.setFont('helvetica', 'bold');
-    doc.text('DETALLE DE CONSUMO:', 5, yAfterAddress + 4);
-    doc.setFont('helvetica', 'normal');
-    
-    doc.text(`Lectura Anterior: ${cons.lecturaAnterior ?? 0} kWh`, 5, yAfterAddress + 9);
-    doc.text(`Lectura Actual: ${cons.lecturaActual ?? 0} kWh`, 5, yAfterAddress + 14);
-    doc.text(`Consumo del Mes: ${cons.kwh || 0} kWh`, 5, yAfterAddress + 19);
-    
-    const yAfterConsumo = yAfterAddress + 23;
-    doc.line(5, yAfterConsumo, 75, yAfterConsumo);
-
-    // --- CALCULOS DE PAGO ---
-    doc.setFont('helvetica', 'bold');
-    doc.text('DETALLE DE CONCEPTOS:', 5, yAfterConsumo + 4);
-    
-    let y = yAfterConsumo + 9;
-    doc.setFont('helvetica', 'normal');
-    doc.text(`Consumo Eléctrico:`, 5, y);
-    doc.text(`S/ ${(cons.montoCalculado || 0).toFixed(2)}`, 75, y, { align: 'right' });
-    
-    if (debtInfo.previousUnpaid && debtInfo.previousUnpaid.length > 0) {
-      debtInfo.previousUnpaid.forEach((unpaid: any) => {
-        y += 5;
-        doc.text(`Deuda mes ${unpaid.mes}:`, 5, y);
-        doc.text(`S/ ${(unpaid.montoCalculado || 0).toFixed(2)}`, 75, y, { align: 'right' });
-      });
-    }
-
-    const totalAPagar = (cons.montoCalculado || 0) + (debtInfo.totalDeuda || 0);
-    
-    y += 7;
-    doc.line(5, y - 4, 75, y - 4);
-    doc.setFont('helvetica', 'bold');
-    doc.text(`TOTAL A PAGAR:`, 5, y);
-    doc.text(`S/ ${totalAPagar.toFixed(2)}`, 75, y, { align: 'right' });
-    
-    y += 7;
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7);
-    const monthName = new Date(`${cons.mes}-02`).toLocaleDateString('es', { month: 'long' });
-    doc.text(`* Vence el último día de ${monthName}.`, 5, y);
-    
-    if (debtInfo.warning) {
-      y += 4;
-      doc.setFont('helvetica', 'bold');
-      doc.setTextColor(220, 38, 38);
-      doc.text('ATENCIÓN: SERVICIO APTO PARA CORTE', 5, y);
-      doc.setTextColor(0, 0, 0);
-    }
-
-    y += 10;
-    // Draw simulated QR pixel pattern in ticket box
-    const qrX = centerX - 10;
-    const qrY = y;
-    const qrSize = 20;
-    doc.rect(qrX, qrY, qrSize, qrSize);
-    
-    doc.setFillColor(0, 0, 0);
-    doc.rect(qrX + 1, qrY + 1, 5, 5);
-    doc.setFillColor(255, 255, 255);
-    doc.rect(qrX + 1.8, qrY + 1.8, 3.4, 3.4);
-    doc.setFillColor(0, 0, 0);
-    doc.rect(qrX + 2.5, qrY + 2.5, 2, 2);
-
-    doc.rect(qrX + qrSize - 6, qrY + 1, 5, 5);
-    doc.setFillColor(255, 255, 255);
-    doc.rect(qrX + qrSize - 5.2, qrY + 1.8, 3.4, 3.4);
-    doc.setFillColor(0, 0, 0);
-    doc.rect(qrX + qrSize - 4.5, qrY + 2.5, 2, 2);
-
-    doc.rect(qrX + 1, qrY + qrSize - 6, 5, 5);
-    doc.setFillColor(255, 255, 255);
-    doc.rect(qrX + 1.8, qrY + qrSize - 5.2, 3.4, 3.4);
-    doc.setFillColor(0, 0, 0);
-    doc.rect(qrX + 2.5, qrY + qrSize - 4.5, 2, 2);
-
-    doc.setFontSize(6);
-    doc.text('ESCANEE PARA VALIDAR', centerX, y + 24, { align: 'center' });
-
-    doc.save(`Ticket_Consumo_${cons.codigoSuministro || client.codigoSuministro}_${cons.mes}.pdf`);
-    return true;
-  } catch (error) {
-    console.error('Error generating consumption ticket print:', error);
-    return false;
-  }
+export interface NewSaleReceiptPdfData {
+  comprobante: string;
+  fechaLima: string;
+  clienteNombre: string;
+  dniRuc: string;
+  tipoPersona: 'PERSONA' | 'EMPRESA';
+  tipoServicio: 'SOCIO' | 'USUARIO';
+  codigoSuministro: string;
+  faseSuministro: 'MONOFASICO' | 'TRIFASICO';
+  medidorNumero: string;
+  medidorMarca: string;
+  direccionCompleta: string;
+  montoTotal: number;
+  metodoPago: string;
+  observaciones?: string;
+  operadorEmail?: string;
 }
 
+export async function generateNewServiceSalePDF(data: NewSaleReceiptPdfData): Promise<void> {
+  const { jsPDF, autoTable } = await loadPdfLibs();
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+
+  doc.setFillColor(11, 14, 20);
+  doc.rect(0, 0, pageWidth, 34, 'F');
+
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(15);
+  doc.text('MINIHIDRO PACCHA', 14, 13);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  doc.text('Mini Central Hidroeléctrica Comunal PACCHA · RUC Institucional', 14, 19);
+  doc.text('COMPROBANTE DE VENTA DE NUEVO SERVICIO ELÉCTRICO', 14, 26);
+
+  doc.setFillColor(59, 130, 246);
+  doc.roundedRect(pageWidth - 72, 8, 58, 18, 2, 2, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.text('COMPROBANTE N°', pageWidth - 68, 14);
+  doc.setFontSize(11);
+  doc.text(safeText(data.comprobante), pageWidth - 68, 21);
+
+  doc.setTextColor(15, 23, 42);
+  doc.setFontSize(9.5);
+  doc.setFont('helvetica', 'normal');
+  doc.text(`Fecha de emisión (Lima): ${formatLimaDateTime(data.fechaLima)}`, 14, 43);
+  doc.text(`Suministro asignado: ${safeText(data.codigoSuministro)}`, pageWidth - 72, 43);
+
+  autoTable(doc, {
+    startY: 48,
+    head: [['Datos del Titular y Suministro', 'Detalle']],
+    body: [
+      ['Titular / Razón Social', safeText(data.clienteNombre)],
+      ['Tipo de Persona', data.tipoPersona === 'EMPRESA' ? 'Persona Jurídica' : 'Persona Natural'],
+      ['DNI / RUC', safeText(data.dniRuc)],
+      ['Condición del Servicio', data.tipoServicio],
+      ['Código de Suministro', safeText(data.codigoSuministro)],
+      ['Fase Eléctrica', data.faseSuministro],
+      ['Medidor Asignado', `${safeText(data.medidorNumero)} (${safeText(data.medidorMarca)})`],
+      ['Dirección del Servicio', safeText(data.direccionCompleta)],
+      ['Método de Pago', safeText(data.metodoPago)],
+    ],
+    theme: 'grid',
+    headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255] },
+    styles: { fontSize: 9, cellPadding: 2.8 },
+    columnStyles: { 0: { fontStyle: 'bold', cellWidth: 62 } },
+  });
+
+  const afterInfoY = (doc as jsPDFType & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 125;
+
+  autoTable(doc, {
+    startY: afterInfoY + 6,
+    head: [['Concepto de Cobro', 'Importe']],
+    body: [
+      ['Instalación, trámite de alta y habilitación de nuevo suministro eléctrico', formatCurrency(data.montoTotal)],
+      ['TOTAL PAGADO', formatCurrency(data.montoTotal)],
+    ],
+    theme: 'grid',
+    headStyles: { fillColor: [16, 185, 129], textColor: [15, 23, 42] },
+    styles: { fontSize: 10, cellPadding: 3 },
+    columnStyles: { 1: { halign: 'right', fontStyle: 'bold', cellWidth: 45 } },
+  });
+
+  const finalY = (doc as jsPDFType & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 165;
+  if (data.observaciones) {
+    doc.setFontSize(8.5);
+    doc.setTextColor(71, 85, 105);
+    doc.text(`Observaciones: ${safeText(data.observaciones)}`, 14, finalY + 8, { maxWidth: pageWidth - 28 });
+  }
+
+  doc.setFontSize(8);
+  doc.setTextColor(100, 116, 139);
+  doc.text(
+    `Registrado por: ${safeText(data.operadorEmail || 'Sistema')} · Documento emitido en zona horaria America/Lima.`,
+    14,
+    280
+  );
+
+  doc.save(`Comprobante_${data.comprobante}_${data.codigoSuministro}.pdf`);
+}
+
+export interface ConsumptionReceiptPdfData {
+  reciboNo: string;
+  mes: string;
+  fechaLectura: string;
+  clienteNombre: string;
+  dniRuc: string;
+  codigoSuministro: string;
+  faseSuministro: 'MONOFASICO' | 'TRIFASICO';
+  isSocio: boolean;
+  medidorNumero?: string;
+  lecturaAnterior: number;
+  lecturaActual: number;
+  reinicioMedidor?: boolean;
+  lecturaMaximaUtilizada?: number;
+  kwh: number;
+  montoCalculado: number;
+  saldo: number;
+  estadoPago: string;
+  exoneradoComite?: boolean;
+  diasExonerados?: number;
+  descuentoExoneracion?: number;
+  observacion?: string;
+}
+
+export async function generateConsumptionReceiptPDF(data: ConsumptionReceiptPdfData): Promise<void> {
+  const { jsPDF, autoTable } = await loadPdfLibs();
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+
+  doc.setFillColor(11, 14, 20);
+  doc.rect(0, 0, pageWidth, 34, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(15);
+  doc.text('MINIHIDRO PACCHA', 14, 13);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  doc.text('Recibo Mensual de Consumo de Energía Eléctrica', 14, 20);
+  doc.text(`Periodo facturado: ${formatLimaMonthLabel(data.mes)}`, 14, 26);
+
+  doc.setFillColor(59, 130, 246);
+  doc.roundedRect(pageWidth - 76, 8, 62, 18, 2, 2, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.text('RECIBO N°', pageWidth - 72, 14);
+  doc.setFontSize(10.5);
+  doc.text(safeText(data.reciboNo), pageWidth - 72, 21);
+
+  autoTable(doc, {
+    startY: 42,
+    head: [['Titular y Suministro', 'Información']],
+    body: [
+      ['Titular', safeText(data.clienteNombre)],
+      ['DNI / RUC', safeText(data.dniRuc)],
+      ['Código de Suministro', safeText(data.codigoSuministro)],
+      ['Categoría / Fase', `${data.isSocio ? 'SOCIO' : 'USUARIO'} · ${data.faseSuministro}`],
+      ['Medidor', safeText(data.medidorNumero || 'Asignado')],
+      ['Fecha de Lectura', formatLimaDateTime(data.fechaLectura)],
+      ['Estado de Pago', safeText(data.estadoPago)],
+    ],
+    theme: 'grid',
+    headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255] },
+    styles: { fontSize: 9, cellPadding: 2.5 },
+    columnStyles: { 0: { fontStyle: 'bold', cellWidth: 60 } },
+  });
+
+  const afterInfo = (doc as jsPDFType & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 110;
+
+  const billingRows: (string | number)[][] = [
+    ['Lectura Anterior (kWh)', data.lecturaAnterior.toFixed(2)],
+    ['Lectura Actual (kWh)', data.lecturaActual.toFixed(2)],
+  ];
+  if (data.reinicioMedidor && data.lecturaMaximaUtilizada) {
+    billingRows.push(['Reinicio de Medidor (Máx. escala)', `${data.lecturaMaximaUtilizada.toFixed(2)} kWh`]);
+  }
+  billingRows.push(['Consumo Facturado (kWh)', `${data.kwh.toFixed(2)} kWh`]);
+  if (data.exoneradoComite && (data.descuentoExoneracion ?? 0) > 0) {
+    billingRows.push([
+      `Exoneración Comité Directivo (${data.diasExonerados ?? 0} días)`,
+      `- ${formatCurrency(data.descuentoExoneracion ?? 0)}`,
+    ]);
+  }
+  billingRows.push(['Monto Total Facturado', formatCurrency(data.montoCalculado)]);
+  billingRows.push(['Saldo Pendiente', formatCurrency(data.saldo)]);
+
+  autoTable(doc, {
+    startY: afterInfo + 6,
+    head: [['Detalle de Lectura y Facturación', 'Valor']],
+    body: billingRows,
+    theme: 'grid',
+    headStyles: { fillColor: [16, 185, 129], textColor: [15, 23, 42] },
+    styles: { fontSize: 9.5, cellPadding: 2.8 },
+    columnStyles: { 1: { halign: 'right', fontStyle: 'bold', cellWidth: 50 } },
+  });
+
+  const finalY = (doc as jsPDFType & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 175;
+  if (data.observacion) {
+    doc.setFontSize(8.5);
+    doc.setTextColor(71, 85, 105);
+    doc.text(`Observación: ${safeText(data.observacion)}`, 14, finalY + 8, { maxWidth: pageWidth - 28 });
+  }
+
+  doc.save(`${data.reciboNo}_${data.codigoSuministro}.pdf`);
+}
+
+export interface FinancialReceiptPdfData {
+  comprobante: string;
+  fecha: string;
+  tipo: 'INGRESO' | 'EGRESO';
+  categoria: string;
+  destinatario: string;
+  codigoSuministro?: string;
+  descripcion: string;
+  metodoPago: string;
+  montoTotal: number;
+  montoMora?: number;
+}
+
+export async function generateFinancialReceiptPDF(data: FinancialReceiptPdfData): Promise<void> {
+  const { jsPDF, autoTable } = await loadPdfLibs();
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+
+  doc.setFillColor(11, 14, 20);
+  doc.rect(0, 0, pageWidth, 32, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(15);
+  doc.text('MINIHIDRO PACCHA', 14, 13);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  doc.text(`COMPROBANTE DE ${data.tipo} — CAJA COMUNAL`, 14, 21);
+
+  doc.setFillColor(59, 130, 246);
+  doc.roundedRect(pageWidth - 74, 7, 60, 18, 2, 2, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.text('COMPROBANTE N°', pageWidth - 70, 13);
+  doc.setFontSize(10.5);
+  doc.text(safeText(data.comprobante), pageWidth - 70, 20);
+
+  const mora = Number(data.montoMora ?? 0);
+  const capital = Number(Math.max(0, data.montoTotal - mora).toFixed(2));
+
+  autoTable(doc, {
+    startY: 40,
+    head: [['Detalle del Movimiento', 'Información']],
+    body: [
+      ['Fecha / Hora (Lima)', formatLimaDateTime(data.fecha)],
+      ['Tipo / Categoría', `${data.tipo} · ${safeText(data.categoria)}`],
+      ['Titular / Destinatario', safeText(data.destinatario || '—')],
+      ['Suministro', safeText(data.codigoSuministro || 'No aplica')],
+      ['Método de Pago', safeText(data.metodoPago)],
+      ['Descripción', safeText(data.descripcion)],
+    ],
+    theme: 'grid',
+    headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255] },
+    styles: { fontSize: 9, cellPadding: 2.6 },
+    columnStyles: { 0: { fontStyle: 'bold', cellWidth: 55 } },
+  });
+
+  const afterInfo = (doc as jsPDFType & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 100;
+  const rows: (string | number)[][] = [['Importe Principal', formatCurrency(capital)]];
+  if (mora > 0) {
+    rows.push(['Mora Aplicada (desglose separado)', formatCurrency(mora)]);
+  }
+  rows.push(['TOTAL REGISTRADO', formatCurrency(data.montoTotal)]);
+
+  autoTable(doc, {
+    startY: afterInfo + 6,
+    head: [['Concepto', 'Importe']],
+    body: rows,
+    theme: 'grid',
+    headStyles: { fillColor: [16, 185, 129], textColor: [15, 23, 42] },
+    styles: { fontSize: 10, cellPadding: 3 },
+    columnStyles: { 1: { halign: 'right', fontStyle: 'bold', cellWidth: 48 } },
+  });
+
+  doc.save(`Comprobante_${data.comprobante}.pdf`);
+}
+
+export interface SalaryPayslipPdfData {
+  comprobante: string;
+  trabajadorNombreCompleto: string;
+  trabajadorDni: string;
+  trabajadorCargo: string;
+  mesPagado: string;
+  fechaPago: string;
+  monto: number;
+  metodoPago?: string;
+  observaciones?: string;
+}
+
+export async function generateSalaryPayslipPDF(data: SalaryPayslipPdfData): Promise<void> {
+  const { jsPDF, autoTable } = await loadPdfLibs();
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+
+  doc.setFillColor(11, 14, 20);
+  doc.rect(0, 0, pageWidth, 34, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(15);
+  doc.text('MINIHIDRO PACCHA', 14, 13);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  doc.text('BOLETA DE PAGO DE REMUNERACIONES', 14, 20);
+  doc.text(`Período remunerado: ${formatLimaMonthLabel(data.mesPagado)}`, 14, 26);
+
+  doc.setFillColor(59, 130, 246);
+  doc.roundedRect(pageWidth - 74, 8, 60, 18, 2, 2, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.text('BOLETA / COMP. N°', pageWidth - 70, 14);
+  doc.setFontSize(10.5);
+  doc.text(safeText(data.comprobante), pageWidth - 70, 21);
+
+  autoTable(doc, {
+    startY: 42,
+    head: [['Datos del Trabajador', 'Detalle']],
+    body: [
+      ['Nombres y Apellidos', safeText(data.trabajadorNombreCompleto)],
+      ['DNI', safeText(data.trabajadorDni)],
+      ['Cargo / Puesto', safeText(data.trabajadorCargo)],
+      ['Mes Pagado', formatLimaMonthLabel(data.mesPagado)],
+      ['Fecha de Pago (Lima)', formatLimaDateTime(data.fechaPago)],
+      ['Método de Pago', safeText(data.metodoPago || 'EFECTIVO / CAJA')],
+    ],
+    theme: 'grid',
+    headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255] },
+    styles: { fontSize: 9.5, cellPadding: 2.8 },
+    columnStyles: { 0: { fontStyle: 'bold', cellWidth: 60 } },
+  });
+
+  const afterInfo = (doc as jsPDFType & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 105;
+
+  autoTable(doc, {
+    startY: afterInfo + 6,
+    head: [['Concepto Remunerativo', 'Importe']],
+    body: [
+      [`Remuneración Mensual (${formatLimaMonthLabel(data.mesPagado)})`, formatCurrency(data.monto)],
+      ['NETO PAGADO', formatCurrency(data.monto)],
+    ],
+    theme: 'grid',
+    headStyles: { fillColor: [16, 185, 129], textColor: [15, 23, 42] },
+    styles: { fontSize: 10, cellPadding: 3 },
+    columnStyles: { 1: { halign: 'right', fontStyle: 'bold', cellWidth: 48 } },
+  });
+
+  const finalY = (doc as jsPDFType & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 150;
+  if (data.observaciones) {
+    doc.setFontSize(8.5);
+    doc.setTextColor(71, 85, 105);
+    doc.text(`Observaciones: ${safeText(data.observaciones)}`, 14, finalY + 8, {
+      maxWidth: pageWidth - 28,
+    });
+  }
+
+  doc.setDrawColor(148, 163, 184);
+  doc.line(25, finalY + 38, 90, finalY + 38);
+  doc.line(pageWidth - 90, finalY + 38, pageWidth - 25, finalY + 38);
+  doc.setFontSize(8.5);
+  doc.setTextColor(51, 65, 85);
+  doc.text('Firma Tesorería / Administración', 33, finalY + 43);
+  doc.text('Firma Recibí Conforme (Trabajador)', pageWidth - 85, finalY + 43);
+
+  doc.save(`Boleta_${data.comprobante}_${data.trabajadorDni}_${data.mesPagado}.pdf`);
+}
+
+export interface MeetingMinutesPdfData {
+  motivo: string;
+  fecha: string;
+  horaTermino?: string;
+  lugar: string;
+  invitados: string;
+  estado: string;
+  temas?: string;
+  acta?: string;
+  attendanceRows: { nombre: string; dniRuc: string; tipo: string; asistencia: string }[];
+}
+
+export async function generateMeetingMinutesPDF(data: MeetingMinutesPdfData): Promise<void> {
+  const { jsPDF, autoTable } = await loadPdfLibs();
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+
+  doc.setFillColor(11, 14, 20);
+  doc.rect(0, 0, pageWidth, 30, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(14);
+  doc.text('MINIHIDRO PACCHA — ACTA DE ASAMBLEA COMUNAL', 14, 13);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  doc.text(safeText(data.motivo), 14, 21);
+
+  autoTable(doc, {
+    startY: 36,
+    head: [['Información General', 'Detalle']],
+    body: [
+      ['Fecha de Asamblea', safeText(data.fecha)],
+      ['Hora de Término', safeText(data.horaTermino || 'En curso / No registrada')],
+      ['Lugar', safeText(data.lugar)],
+      ['Convocatoria', data.invitados === 'SOCIO' ? 'Solo Socios' : 'Todos los Titulares'],
+      ['Estado', safeText(data.estado)],
+      ['Temas / Agenda', safeText(data.temas || '—')],
+    ],
+    theme: 'grid',
+    headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255] },
+    styles: { fontSize: 8.5, cellPadding: 2.3 },
+    columnStyles: { 0: { fontStyle: 'bold', cellWidth: 45 } },
+  });
+
+  let nextY =
+    ((doc as jsPDFType & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 90) + 6;
+
+  doc.setTextColor(15, 23, 42);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.text('Desarrollo y Acuerdos del Acta', 14, nextY);
+  nextY += 5;
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  const actaLines = doc.splitTextToSize(
+    safeText(data.acta || 'Sin texto de acta registrado.'),
+    pageWidth - 28
+  );
+  doc.text(actaLines, 14, nextY);
+  nextY += actaLines.length * 4.5 + 6;
+
+  autoTable(doc, {
+    startY: nextY,
+    head: [['Titular / Asistente', 'DNI/RUC', 'Condición', 'Asistencia']],
+    body: data.attendanceRows.map((r) => [
+      safeText(r.nombre),
+      safeText(r.dniRuc),
+      safeText(r.tipo),
+      safeText(r.asistencia),
+    ]),
+    theme: 'grid',
+    headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255] },
+    styles: { fontSize: 8, cellPadding: 2 },
+  });
+
+  doc.save(`Acta_Asamblea_${data.fecha.slice(0, 10)}.pdf`);
+}

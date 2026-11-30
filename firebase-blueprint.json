@@ -2,142 +2,370 @@
   "entities": {
     "Client": {
       "title": "Client",
-      "description": "Represents a client / member of the system",
+      "description": "Socio o usuario titular de servicios eléctricos",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "nombres": { "type": "string" },
-        "apellidos": { "type": "string" },
-        "tipoPersona": { "type": "string" },
-        "dni": { "type": "string" },
-        "direccion": { "type": "string" },
-        "numeroDireccion": { "type": "string" },
-        "referenciaDireccion": { "type": "string" },
-        "telefono": { "type": "string" },
-        "correo": { "type": "string" },
-        "codigoSuministro": { "type": "string" },
-        "suministros": { "type": "array" },
-        "numeroMedidor": { "type": "string" },
+        "tipoPersona": { "type": "string", "enum": ["PERSONA", "EMPRESA"] },
+        "nombres": { "type": "string", "maxLength": 100 },
+        "apellidos": { "type": "string", "maxLength": 120 },
+        "razonSocial": { "type": "string", "maxLength": 180 },
+        "dniRuc": { "type": "string", "pattern": "^(\\d{8}|\\d{11})$" },
+        "telefono": { "type": "string", "minLength": 6, "maxLength": 20 },
+        "correo": { "type": "string", "maxLength": 120 },
+        "direccion": { "type": "object" },
         "tipo": { "type": "string", "enum": ["SOCIO", "USUARIO"] },
-        "faseSuministro": { "type": "string" },
-        "estado": { "type": "string", "enum": ["ACTIVO", "INACTIVO", "CORTADO"] },
-        "fechaRegistro": { "type": "string" },
-        "createdBy": { "type": "string" }
+        "estado": { "type": "string", "enum": ["ACTIVO", "INACTIVO", "PRE_CORTE", "CORTADO"] },
+        "consentimientoDatos": { "type": "boolean" },
+        "consentimientoFecha": { "type": "string", "maxLength": 40 },
+        "fechaRegistro": { "type": "string", "maxLength": 40 },
+        "preCorteFechaNotificacion": { "type": "string", "maxLength": 40 },
+        "preCorteFechaLimite": { "type": "string", "maxLength": 40 },
+        "preCorteObservacion": { "type": "string", "maxLength": 300 },
+        "preCorteNotificadoPorUid": { "type": "string", "maxLength": 128 },
+        "createdByUid": { "type": "string", "maxLength": 128 }
       },
-      "required": ["id", "nombres", "apellidos", "dni", "tipo", "estado", "fechaRegistro"]
+      "required": ["tipoPersona", "dniRuc", "telefono", "direccion", "tipo", "estado", "consentimientoDatos", "fechaRegistro", "createdByUid"]
+    },
+    "SupplyInfo": {
+      "title": "SupplyInfo",
+      "description": "Fuente de verdad única del suministro eléctrico",
+      "type": "object",
+      "properties": {
+        "codigoSuministro": { "type": "string", "pattern": "^[A-Z0-9-]{3,32}$" },
+        "titularActualId": { "type": "string", "maxLength": 128 },
+        "faseSuministro": { "type": "string", "enum": ["MONOFASICO", "TRIFASICO"] },
+        "isSocio": { "type": "boolean" },
+        "fechaSocio": { "type": "string", "maxLength": 40 },
+        "direccionPropia": { "type": "object" },
+        "medidorActualId": { "type": "string", "maxLength": 128 },
+        "estado": { "type": "string", "enum": ["ACTIVO", "INACTIVO", "PRE_CORTE", "CORTADO"] },
+        "fechaCreacion": { "type": "string", "maxLength": 40 },
+        "actualizadoEn": { "type": "string", "maxLength": 40 },
+        "preCorteFechaNotificacion": { "type": "string", "maxLength": 40 },
+        "preCorteFechaLimite": { "type": "string", "maxLength": 40 },
+        "preCorteObservacion": { "type": "string", "maxLength": 300 },
+        "preCorteNotificadoPorUid": { "type": "string", "maxLength": 128 },
+        "createdByUid": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["codigoSuministro", "titularActualId", "faseSuministro", "isSocio", "direccionPropia", "estado", "fechaCreacion", "actualizadoEn", "createdByUid"]
+    },
+    "SupplyTitular": {
+      "title": "SupplyTitular",
+      "description": "Historial de cambios de titularidad del suministro",
+      "type": "object",
+      "properties": {
+        "clientId": { "type": "string", "maxLength": 128 },
+        "nombreTitular": { "type": "string", "maxLength": 200 },
+        "dniRuc": { "type": "string", "pattern": "^(\\d{8}|\\d{11})$" },
+        "fechaInicio": { "type": "string", "maxLength": 40 },
+        "fechaFin": { "type": "string", "maxLength": 40 },
+        "motivoCambio": { "type": "string", "maxLength": 250 },
+        "comprobanteTransferencia": { "type": "string", "maxLength": 64 },
+        "registradoPorUid": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["clientId", "nombreTitular", "dniRuc", "fechaInicio", "motivoCambio", "registradoPorUid"]
+    },
+    "Medidor": {
+      "title": "Medidor",
+      "description": "Inventario y trazabilidad de medidores instalados",
+      "type": "object",
+      "properties": {
+        "numero": { "type": "string", "maxLength": 40 },
+        "marca": { "type": "string", "maxLength": 60 },
+        "fase": { "type": "string", "enum": ["MONOFASICO", "TRIFASICO"] },
+        "fechaInstalacion": { "type": "string", "maxLength": 20 },
+        "estado": { "type": "string", "enum": ["ACTIVO", "INACTIVO", "AVERIADO", "RETIRADO"] },
+        "lecturaInicial": { "type": "number" },
+        "lecturaMaxima": { "type": "number" },
+        "codigoSuministroActual": { "type": "string", "maxLength": 32 },
+        "historialCambios": { "type": "array" },
+        "createdByUid": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["numero", "marca", "fase", "fechaInstalacion", "estado", "lecturaInicial", "lecturaMaxima", "createdByUid"]
     },
     "Consumption": {
       "title": "Consumption",
-      "description": "Represents a monthly water or electricity consumption reading and billing details",
+      "description": "Lectura mensual y facturación del consumo eléctrico",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "clientId": { "type": "string" },
-        "codigoSuministro": { "type": "string" },
-        "fechaLectura": { "type": "string" },
-        "mes": { "type": "string" },
-        "kwh": { "type": "number" },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "codigoSuministro": { "type": "string", "maxLength": 32 },
+        "medidorId": { "type": "string", "maxLength": 128 },
+        "mes": { "type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])$" },
+        "fechaLectura": { "type": "string", "maxLength": 40 },
         "lecturaAnterior": { "type": "number" },
         "lecturaActual": { "type": "number" },
+        "reinicioMedidor": { "type": "boolean" },
+        "lecturaMaximaUtilizada": { "type": "number" },
+        "kwh": { "type": "number" },
         "montoCalculado": { "type": "number" },
-        "estadoPago": { "type": "string", "enum": ["PENDIENTE", "PAGADO"] },
-        "observacion": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "reciboNo": { "type": "string" }
+        "saldo": { "type": "number" },
+        "estadoPago": { "type": "string", "enum": ["PENDIENTE", "PARCIAL", "PAGADO", "ANULADO"] },
+        "reciboNo": { "type": "string", "pattern": "^REC-\\d{4}-(0[1-9]|1[0-2])-\\d{4,}$" },
+        "evidenciaUrl": { "type": "string", "maxLength": 500 },
+        "evidenciaPath": { "type": "string", "maxLength": 300 },
+        "observacion": { "type": "string", "maxLength": 300 },
+        "motivoAnulacion": { "type": "string", "maxLength": 300 },
+        "esRetroactiva": { "type": "boolean" },
+        "motivoRetroactiva": { "type": "string", "maxLength": 300 },
+        "motivoEdicion": { "type": "string", "maxLength": 300 },
+        "editedByUid": { "type": "string", "maxLength": 128 },
+        "editedAt": { "type": "string", "maxLength": 40 },
+        "fechaPago": { "type": "string", "maxLength": 40 },
+        "comprobantePago": { "type": "string", "maxLength": 64 },
+        "metodoPago": { "type": "string", "enum": ["EFECTIVO", "TRANSFERENCIA", "TARJETA"] },
+        "montoMora": { "type": "number" },
+        "moraPagada": { "type": "number" },
+        "exoneradoComite": { "type": "boolean" },
+        "diasExonerados": { "type": "number" },
+        "descuentoExoneracion": { "type": "number" },
+        "createdByUid": { "type": "string", "maxLength": 128 }
       },
-      "required": ["id", "clientId", "codigoSuministro", "fechaLectura", "mes", "kwh", "montoCalculado", "estadoPago", "reciboNo"]
+      "required": ["clientId", "codigoSuministro", "mes", "fechaLectura", "lecturaAnterior", "lecturaActual", "kwh", "montoCalculado", "saldo", "estadoPago", "reciboNo", "createdByUid"]
     },
     "Transaction": {
       "title": "Transaction",
-      "description": "Represents financial cash flow transactions (income or expense)",
+      "description": "Movimiento de caja con soporte de reversa",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
         "tipo": { "type": "string", "enum": ["INGRESO", "EGRESO"] },
-        "categoria": { "type": "string" },
+        "categoria": { "type": "string", "maxLength": 40 },
         "monto": { "type": "number" },
-        "fecha": { "type": "string" },
-        "descripcion": { "type": "string" },
-        "destinatario": { "type": "string" },
-        "clientId": { "type": "string" },
-        "codigoSuministro": { "type": "string" },
-        "createdBy": { "type": "string" },
+        "montoMora": { "type": "number" },
+        "fecha": { "type": "string", "maxLength": 40 },
+        "mes": { "type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])$" },
+        "descripcion": { "type": "string", "maxLength": 300 },
+        "destinatario": { "type": "string", "maxLength": 150 },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "codigoSuministro": { "type": "string", "maxLength": 32 },
+        "consumptionId": { "type": "string", "maxLength": 128 },
+        "fineId": { "type": "string", "maxLength": 128 },
+        "pagoSueldoId": { "type": "string", "maxLength": 128 },
+        "comprobante": { "type": "string", "maxLength": 64 },
+        "metodoPago": { "type": "string", "enum": ["EFECTIVO", "TRANSFERENCIA", "TARJETA"] },
         "conciliado": { "type": "boolean" },
-        "referencia": { "type": "string" },
-        "comprobante": { "type": "string" },
-        "metodoPago": { "type": "string" }
+        "estado": { "type": "string", "enum": ["VIGENTE", "ANULADO"] },
+        "esReversa": { "type": "boolean" },
+        "esAdelanto": { "type": "boolean" },
+        "transaccionOrigenId": { "type": "string", "maxLength": 128 },
+        "motivoAnulacion": { "type": "string", "maxLength": 300 },
+        "createdByUid": { "type": "string", "maxLength": 128 }
       },
-      "required": ["id", "tipo", "categoria", "monto", "fecha", "descripcion"]
+      "required": ["tipo", "categoria", "monto", "fecha", "descripcion", "comprobante", "metodoPago", "conciliado", "estado", "createdByUid"]
     },
     "Meeting": {
       "title": "Meeting",
-      "description": "Represents community meetings and assemblies",
+      "description": "Asambleas comunales y control de asistencia",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "fecha": { "type": "string" },
-        "horaTermino": { "type": "string" },
-        "motivo": { "type": "string" },
+        "fecha": { "type": "string", "maxLength": 40 },
+        "horaTermino": { "type": "string", "maxLength": 20 },
+        "motivo": { "type": "string", "maxLength": 200 },
+        "lugar": { "type": "string", "maxLength": 150 },
+        "temas": { "type": "string", "maxLength": 1500 },
+        "acta": { "type": "string", "maxLength": 10000 },
+        "invitados": { "type": "string", "enum": ["SOCIO", "TODOS"] },
+        "estado": { "type": "string", "enum": ["PROGRAMADA", "EN_CURSO", "FINALIZADA", "CANCELADA"] },
         "asistencia": { "type": "object" },
-        "lugar": { "type": "string" },
-        "temas": { "type": "string" },
-        "acta": { "type": "string" },
-        "invitados": { "type": "string" },
-        "finalizada": { "type": "boolean" },
-        "estado": { "type": "string" },
-        "createdBy": { "type": "string" }
+        "createdByUid": { "type": "string", "maxLength": 128 }
       },
-      "required": ["id", "fecha", "motivo"]
+      "required": ["fecha", "motivo", "lugar", "invitados", "estado", "asistencia", "createdByUid"]
     },
     "Fine": {
       "title": "Fine",
-      "description": "Represents community and meeting penalties/fines",
+      "description": "Multas por inasistencia o incumplimiento",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "clientId": { "type": "string" },
-        "meetingId": { "type": "string" },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "clientName": { "type": "string", "maxLength": 200 },
+        "codigoSuministro": { "type": "string", "maxLength": 32 },
+        "meetingId": { "type": "string", "maxLength": 128 },
         "monto": { "type": "number" },
-        "motivo": { "type": "string" },
-        "estadoPago": { "type": "string", "enum": ["PENDIENTE", "PAGADO"] },
-        "fecha": { "type": "string" },
-        "createdBy": { "type": "string" }
+        "saldo": { "type": "number" },
+        "montoMora": { "type": "number" },
+        "motivo": { "type": "string", "maxLength": 250 },
+        "estadoPago": { "type": "string", "enum": ["PENDIENTE", "PARCIAL", "PAGADO", "PAGADA", "EXONERADO", "CONDONADA", "APELADA", "ANULADO"] },
+        "estadoApelacion": { "type": "string", "enum": ["NINGUNA", "EN_REVISION", "ACEPTADA", "RECHAZADA"] },
+        "detalleApelacion": { "type": "string", "maxLength": 500 },
+        "motivoCondonacion": { "type": "string", "maxLength": 500 },
+        "condonadoPorUid": { "type": "string", "maxLength": 128 },
+        "fechaPago": { "type": "string", "maxLength": 40 },
+        "comprobantePago": { "type": "string", "maxLength": 64 },
+        "fecha": { "type": "string", "maxLength": 40 },
+        "createdByUid": { "type": "string", "maxLength": 128 }
       },
-      "required": ["id", "clientId", "monto", "motivo", "estadoPago", "fecha"]
+      "required": ["clientId", "monto", "motivo", "estadoPago", "estadoApelacion", "fecha", "createdByUid"]
+    },
+    "Trabajador": {
+      "title": "Trabajador",
+      "description": "Personal de planta",
+      "type": "object",
+      "properties": {
+        "nombres": { "type": "string", "maxLength": 100 },
+        "apellidos": { "type": "string", "maxLength": 120 },
+        "dni": { "type": "string", "pattern": "^\\d{8}$" },
+        "cargo": { "type": "string", "maxLength": 100 },
+        "sueldoMensual": { "type": "number" },
+        "telefono": { "type": "string", "maxLength": 20 },
+        "correo": { "type": "string", "maxLength": 120 },
+        "direccion": { "type": "string", "maxLength": 200 },
+        "estado": { "type": "string", "enum": ["ACTIVO", "INACTIVO"] },
+        "fechaRegistro": { "type": "string", "maxLength": 40 },
+        "createdByUid": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["nombres", "apellidos", "dni", "cargo", "sueldoMensual", "estado", "fechaRegistro", "createdByUid"]
+    },
+    "PagoSueldo": {
+      "title": "PagoSueldo",
+      "description": "Pagos de remuneraciones al personal",
+      "type": "object",
+      "properties": {
+        "trabajadorId": { "type": "string", "maxLength": 128 },
+        "trabajadorNombreCompleto": { "type": "string", "maxLength": 200 },
+        "trabajadorDni": { "type": "string", "pattern": "^\\d{8}$" },
+        "trabajadorCargo": { "type": "string", "maxLength": 100 },
+        "monto": { "type": "number" },
+        "mesPagado": { "type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])$" },
+        "fechaPago": { "type": "string", "maxLength": 40 },
+        "comprobante": { "type": "string", "maxLength": 64 },
+        "estado": { "type": "string", "enum": ["VIGENTE", "ANULADO"] },
+        "observaciones": { "type": "string", "maxLength": 300 },
+        "motivoAnulacion": { "type": "string", "maxLength": 300 },
+        "createdByUid": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["trabajadorId", "trabajadorNombreCompleto", "trabajadorDni", "trabajadorCargo", "monto", "mesPagado", "fechaPago", "comprobante", "estado", "createdByUid"]
+    },
+    "Committee": {
+      "title": "Committee",
+      "description": "Comité directivo y exoneraciones",
+      "type": "object",
+      "properties": {
+        "nombrePeriodo": { "type": "string", "maxLength": 120 },
+        "fechaInicio": { "type": "string", "maxLength": 20 },
+        "fechaFin": { "type": "string", "maxLength": 20 },
+        "activo": { "type": "boolean" },
+        "presidente": { "type": "object" },
+        "secretario": { "type": "object" },
+        "tesorero": { "type": "object" },
+        "fiscalizador": { "type": "object" },
+        "vocal": { "type": "object" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["nombrePeriodo", "fechaInicio", "fechaFin", "activo", "presidente", "secretario", "tesorero", "fiscalizador", "createdByUid", "createdAt"]
+    },
+    "Cierre": {
+      "title": "Cierre",
+      "description": "Cierre mensual de caja",
+      "type": "object",
+      "properties": {
+        "mes": { "type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])$" },
+        "totalIngresos": { "type": "number" },
+        "totalEgresos": { "type": "number" },
+        "saldoFinal": { "type": "number" },
+        "morosidad": { "type": "number" },
+        "cerradoPorUid": { "type": "string", "maxLength": 128 },
+        "fechaCierre": { "type": "string", "maxLength": 40 },
+        "estado": { "type": "string", "enum": ["ABIERTO", "CERRADO"] },
+        "observaciones": { "type": "string", "maxLength": 500 },
+        "reabiertoPorUid": { "type": "string", "maxLength": 128 },
+        "fechaReapertura": { "type": "string", "maxLength": 40 },
+        "motivoReapertura": { "type": "string", "maxLength": 500 }
+      },
+      "required": ["mes", "totalIngresos", "totalEgresos", "saldoFinal", "cerradoPorUid", "fechaCierre", "estado"]
+    },
+    "Resumen": {
+      "title": "Resumen",
+      "description": "Resúmenes periódicos consolidados",
+      "type": "object",
+      "properties": {
+        "periodo": { "type": "string", "maxLength": 20 },
+        "totalSocios": { "type": "number" },
+        "totalUsuarios": { "type": "number" },
+        "totalKwh": { "type": "number" },
+        "totalRecaudado": { "type": "number" },
+        "totalEgresos": { "type": "number" },
+        "facturadoMes": { "type": "number" },
+        "morosidadPendiente": { "type": "number" },
+        "ingresosPorCategoria": { "type": "object" },
+        "egresosPorCategoria": { "type": "object" },
+        "generadoPorUid": { "type": "string", "maxLength": 128 },
+        "fechaGeneracion": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["periodo", "totalSocios", "totalUsuarios", "totalKwh", "totalRecaudado", "totalEgresos", "generadoPorUid", "fechaGeneracion"]
+    },
+    "Observacion": {
+      "title": "Observacion",
+      "description": "Observaciones de fiscalización",
+      "type": "object",
+      "properties": {
+        "titulo": { "type": "string", "maxLength": 160 },
+        "moduloAfectado": { "type": "string", "maxLength": 40 },
+        "referenciaId": { "type": "string", "maxLength": 128 },
+        "detalle": { "type": "string", "maxLength": 2000 },
+        "severidad": { "type": "string", "enum": ["BAJA", "MEDIA", "ALTA", "CRITICA"] },
+        "estado": { "type": "string", "enum": ["ABIERTA", "EN_SEGUIMIENTO", "SUBSANADA"] },
+        "respuestaAdmin": { "type": "string", "maxLength": 1000 },
+        "creadoPorUid": { "type": "string", "maxLength": 128 },
+        "creadoPorEmail": { "type": "string", "maxLength": 120 },
+        "fechaRegistro": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["titulo", "moduloAfectado", "detalle", "severidad", "estado", "creadoPorUid", "creadoPorEmail", "fechaRegistro"]
+    },
+    "AdminProfile": {
+      "title": "AdminProfile",
+      "description": "Espejo de perfil operativo sin contraseñas ni hashes",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["ADMIN", "TESORERO", "FISCALIZADOR", "OPERATOR", "SECRETARIO", "VOCAL"] },
+        "nombres": { "type": "string", "maxLength": 100 },
+        "apellidos": { "type": "string", "maxLength": 120 },
+        "mustChangePassword": { "type": "boolean" },
+        "estado": { "type": "string", "enum": ["ACTIVO", "INACTIVO"] },
+        "twoFactorRequired": { "type": "boolean" },
+        "twoFactorEnabled": { "type": "boolean" },
+        "twoFactorUpdatedAt": { "type": "string", "maxLength": 40 },
+        "actualizadoEn": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["uid", "email", "role", "nombres", "apellidos", "mustChangePassword", "estado"]
+    },
+    "MfaPrivate": {
+      "title": "MfaPrivate",
+      "description": "Secreto TOTP 2FA aislado por usuario",
+      "type": "object",
+      "properties": {
+        "secret": { "type": "string", "maxLength": 64 },
+        "enabled": { "type": "boolean" },
+        "enrolledAt": { "type": "string", "maxLength": 40 },
+        "backupHashes": { "type": "array" }
+      },
+      "required": ["secret", "enabled", "enrolledAt"]
     },
     "AuditLog": {
       "title": "AuditLog",
-      "description": "Represents audit logs for tracing actions",
+      "description": "Bitácora append-only con hash SHA-256 encadenado",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "fecha": { "type": "string" },
-        "usuario": { "type": "string" },
-        "accion": { "type": "string" },
-        "modulo": { "type": "string" },
-        "detalles": { "type": "string" }
+        "uid": { "type": "string", "maxLength": 128 },
+        "rol": { "type": "string", "enum": ["ADMIN", "TESORERO", "FISCALIZADOR", "OPERATOR", "SECRETARIO", "VOCAL"] },
+        "usuarioEmail": { "type": "string", "maxLength": 120 },
+        "accion": { "type": "string", "enum": ["CREAR", "ACTUALIZAR", "ANULAR", "REPORTE", "LOGIN", "LOGOUT", "VER_DATO_SENSIBLE"] },
+        "modulo": { "type": "string", "maxLength": 40 },
+        "documentoAfectado": { "type": "string", "maxLength": 200 },
+        "valoresAntes": { "type": "object" },
+        "valoresDespues": { "type": "object" },
+        "fechaLima": { "type": "string", "maxLength": 40 },
+        "previousHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "timestamp": { "type": "string" }
       },
-      "required": ["id", "fecha", "usuario", "accion", "modulo", "detalles"]
-    },
-    "Admin": {
-      "title": "Admin",
-      "description": "Represents system operators and administrative users",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "email": { "type": "string" },
-        "username": { "type": "string" },
-        "password": { "type": "string" },
-        "role": { "type": "string" },
-        "nombres": { "type": "string" },
-        "apellidos": { "type": "string" },
-        "mustChangePassword": { "type": "boolean" }
-      },
-      "required": ["id", "username", "role", "email"]
+      "required": ["uid", "rol", "accion", "modulo", "documentoAfectado", "fechaLima", "previousHash", "hash", "timestamp"]
     },
     "GlobalSettings": {
       "title": "GlobalSettings",
-      "description": "Represents the global parameters config of the ERP",
+      "description": "Parámetros globales y tarifarios",
       "type": "object",
       "properties": {
         "costoSocio": { "type": "number" },
@@ -146,128 +374,102 @@
         "multaReunion": { "type": "number" },
         "costoReconexion": { "type": "number" },
         "consumoMinimo": { "type": "number" },
-        "ventaNuevoServicio": { "type": "number" }
+        "ventaNuevoServicio": { "type": "number" },
+        "diasGracia": { "type": "number" },
+        "mesesParaCorte": { "type": "number" },
+        "porcentajeMora": { "type": "number" }
       },
-      "required": ["costoSocio", "costoUsuario", "consumoMinimo"]
-    },
-    "Committee": {
-      "title": "Committee",
-      "description": "Represents directorship committee details and exoneration rules",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "nombrePeriodo": { "type": "string" },
-        "fechaInicio": { "type": "string" },
-        "fechaFin": { "type": "string" },
-        "activo": { "type": "boolean" },
-        "presidente": { "type": "object" },
-        "secretario": { "type": "object" },
-        "tesorero": { "type": "object" },
-        "fiscalizador": { "type": "object" },
-        "vocal": { "type": "object" },
-        "createdBy": { "type": "string" },
-        "createdAt": { "type": "string" }
-      },
-      "required": ["id", "nombrePeriodo", "fechaInicio", "fechaFin", "activo"]
-    },
-    "Trabajador": {
-      "title": "Trabajador",
-      "description": "Represents system employees",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "nombres": { "type": "string" },
-        "apellidos": { "type": "string" },
-        "dni": { "type": "string" },
-        "cargo": { "type": "string" },
-        "sueldoMensual": { "type": "number" },
-        "telefono": { "type": "string" },
-        "correo": { "type": "string" },
-        "direccion": { "type": "string" },
-        "observaciones": { "type": "string" },
-        "estado": { "type": "string", "enum": ["ACTIVO", "INACTIVO"] },
-        "fechaRegistro": { "type": "string" },
-        "createdBy": { "type": "string" }
-      },
-      "required": ["id", "nombres", "apellidos", "dni", "sueldoMensual", "estado", "fechaRegistro"]
-    },
-    "PagoSueldo": {
-      "title": "PagoSueldo",
-      "description": "Represents paid salary details of employees",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "trabajadorId": { "type": "string" },
-        "trabajadorNombreCompleto": { "type": "string" },
-        "trabajadorDni": { "type": "string" },
-        "trabajadorCargo": { "type": "string" },
-        "monto": { "type": "number" },
-        "mesPagado": { "type": "string" },
-        "fechaPago": { "type": "string" },
-        "comprobante": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "observaciones": { "type": "string" }
-      },
-      "required": ["id", "trabajadorId", "monto", "mesPagado", "fechaPago", "comprobante"]
+      "required": ["costoSocio", "costoUsuario", "costoTrifasico", "multaReunion", "costoReconexion", "consumoMinimo", "ventaNuevoServicio", "diasGracia", "mesesParaCorte", "porcentajeMora"]
     },
     "Counter": {
       "title": "Counter",
-      "description": "Represents consecutive document counters for sequential numbering",
+      "description": "Contadores anuales incrementados dentro de runTransaction",
       "type": "object",
       "properties": {
-        "currentCount": { "type": "number" }
+        "tipo": { "type": "string", "enum": ["REC", "S", "VS", "TR"] },
+        "anio": { "type": "number" },
+        "currentCount": { "type": "number" },
+        "actualizadoEn": { "type": "string", "maxLength": 40 }
       },
-      "required": ["currentCount"]
+      "required": ["tipo", "anio", "currentCount", "actualizadoEn"]
     }
   },
   "firestore": {
     "/clients/{clientId}": {
       "schema": { "$ref": "#/entities/Client" },
-      "description": "Collection of clients and members"
+      "description": "Padrón de clientes sin duplicar suministros"
+    },
+    "/suppliesInfo/{codigoSuministro}": {
+      "schema": { "$ref": "#/entities/SupplyInfo" },
+      "description": "Fuente de verdad única de cada suministro"
+    },
+    "/suppliesInfo/{codigoSuministro}/titulares/{titularId}": {
+      "schema": { "$ref": "#/entities/SupplyTitular" },
+      "description": "Historial de titulares del suministro"
+    },
+    "/medidores/{medidorId}": {
+      "schema": { "$ref": "#/entities/Medidor" },
+      "description": "Medidores físicos y su historial"
     },
     "/consumptions/{consumptionId}": {
       "schema": { "$ref": "#/entities/Consumption" },
-      "description": "Monthly water and electricity consumption records"
+      "description": "Lecturas mensuales y facturación"
     },
     "/transactions/{transactionId}": {
       "schema": { "$ref": "#/entities/Transaction" },
-      "description": "ERP financial cash ledger"
+      "description": "Libro de ingresos y egresos con reversas"
     },
     "/meetings/{meetingId}": {
       "schema": { "$ref": "#/entities/Meeting" },
-      "description": "Registered meetings and attendances"
+      "description": "Reuniones comunales y asistencia"
     },
     "/fines/{fineId}": {
       "schema": { "$ref": "#/entities/Fine" },
-      "description": "Registered fines / penalities"
-    },
-    "/auditLogs/{logId}": {
-      "schema": { "$ref": "#/entities/AuditLog" },
-      "description": "Audit and activity log of operators"
-    },
-    "/admins/{adminId}": {
-      "schema": { "$ref": "#/entities/Admin" },
-      "description": "Administrator and operators authentication details"
-    },
-    "/settings/global": {
-      "schema": { "$ref": "#/entities/GlobalSettings" },
-      "description": "Global erp system-wide settings"
-    },
-    "/comites/{comiteId}": {
-      "schema": { "$ref": "#/entities/Committee" },
-      "description": "Historical and active directorship committees"
+      "description": "Multas y apelaciones"
     },
     "/trabajadores/{trabajadorId}": {
       "schema": { "$ref": "#/entities/Trabajador" },
-      "description": "Active and inactive plant employees"
+      "description": "Trabajadores de planta"
     },
     "/pagosSueldos/{pagoSueldoId}": {
       "schema": { "$ref": "#/entities/PagoSueldo" },
-      "description": "Employee payroll transactions"
+      "description": "Pagos de remuneraciones"
+    },
+    "/comites/{comiteId}": {
+      "schema": { "$ref": "#/entities/Committee" },
+      "description": "Comités directivos"
+    },
+    "/cierres/{cierreId}": {
+      "schema": { "$ref": "#/entities/Cierre" },
+      "description": "Cierres mensuales"
+    },
+    "/resumenes/{resumenId}": {
+      "schema": { "$ref": "#/entities/Resumen" },
+      "description": "Resúmenes consolidados"
+    },
+    "/observaciones/{observacionId}": {
+      "schema": { "$ref": "#/entities/Observacion" },
+      "description": "Observaciones registradas por fiscalización"
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminProfile" },
+      "description": "Perfiles de acceso sincronizados con custom claims"
+    },
+    "/admins/{uid}/private/mfa": {
+      "schema": { "$ref": "#/entities/MfaPrivate" },
+      "description": "Secreto TOTP 2FA aislado por propietario"
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Bitácora inmutable append-only"
+    },
+    "/settings/global": {
+      "schema": { "$ref": "#/entities/GlobalSettings" },
+      "description": "Configuración tarifaria global"
     },
     "/counters/{counterId}": {
       "schema": { "$ref": "#/entities/Counter" },
-      "description": "Atomic incremental counters for safe numbering"
+      "description": "Contadores anuales REC-AAAA, S-AAAA, VS-AAAA, TR-AAAA"
     }
   }
 }
