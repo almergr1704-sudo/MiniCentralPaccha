@@ -40,7 +40,9 @@ import { allocateCounterInTransaction } from './counterService';
 import { ActorInfo, SupplyInfoRecord } from './clientsService';
 import {
   assertMonthOpenInTransaction,
+  readKwhResumenSnapInTransaction,
   readResumenSnapInTransaction,
+  writeKwhResumenDeltaInTransaction,
   writeResumenDeltaInTransaction,
 } from './ledgerHelpers';
 
@@ -202,37 +204,19 @@ export async function registerConsumptionOnline(
   }
 
   const prevHash = await getLatestAuditHash();
-  const auditPayload = await prepareAuditLogPayload(
-    {
-      uid: actor.uid,
-      rol: actor.role,
-      usuarioEmail: actor.email,
-      accion: 'CREAR',
-      modulo: 'CONSUMOS',
-      documentoAfectado: `consumptions/${targetDocId}`,
-      valoresAntes: null,
-      valoresDespues: {
-        codigoSuministro: input.codigoSuministro,
-        mes: input.mes,
-        kwh: billing.kwh,
-        montoCalculado: billing.montoFinal,
-        esRetroactiva: Boolean(input.esRetroactiva),
-        motivoRetroactiva: input.motivoRetroactiva || null,
-      },
-    },
-    prevHash
-  );
-
   const [mesYear] = input.mes.split('-');
   const counterAnio = Number(mesYear) || undefined;
 
   try {
     return await runTransaction(db, async (tx) => {
       const targetRef = doc(db, 'consumptions', targetDocId);
-      const [concurrentSnap, resumenSnap] = await Promise.all([
+      const canReadCierres = actor.role === 'ADMIN' || actor.role === 'TESORERO';
+      const canWriteResumen = actor.role !== 'OPERATOR';
+      const [concurrentSnap, kwhResumenSnap, resumenSnap] = await Promise.all([
         tx.get(targetRef),
-        readResumenSnapInTransaction(tx, input.mes),
-        assertMonthOpenInTransaction(tx, input.mes),
+        readKwhResumenSnapInTransaction(tx, input.mes),
+        canWriteResumen ? readResumenSnapInTransaction(tx, input.mes) : Promise.resolve(null),
+        canReadCierres ? assertMonthOpenInTransaction(tx, input.mes) : Promise.resolve(),
       ]);
       if (concurrentSnap.exists() && concurrentSnap.data().estadoPago !== 'ANULADO') {
         throw new Error(
@@ -244,6 +228,28 @@ export async function registerConsumptionOnline(
         anio: counterAnio,
         month: input.mes,
       });
+
+      const auditPayload = await prepareAuditLogPayload(
+        {
+          uid: actor.uid,
+          rol: actor.role,
+          usuarioEmail: actor.email,
+          accion: 'CREAR',
+          modulo: 'CONSUMOS',
+          documentoAfectado: `consumptions/${targetDocId}`,
+          valoresAntes: null,
+          valoresDespues: {
+            codigoSuministro: input.codigoSuministro,
+            mes: input.mes,
+            kwh: billing.kwh,
+            montoCalculado: billing.montoFinal,
+            esRetroactiva: Boolean(input.esRetroactiva),
+            motivoRetroactiva: input.motivoRetroactiva || null,
+            reciboNo: recCounter.formattedCode,
+          },
+        },
+        prevHash
+      );
 
       const parsed = ConsumptionSchema.parse({
         clientId: input.clientId,
@@ -284,20 +290,24 @@ export async function registerConsumptionOnline(
       });
 
       tx.set(targetRef, parsed);
-      writeResumenDeltaInTransaction(tx, {
+      writeKwhResumenDeltaInTransaction(tx, {
         mes: input.mes,
-        existingSnap: resumenSnap,
+        existingSnap: kwhResumenSnap,
         kwhDelta: billing.kwh,
-        facturadoDelta: billing.montoFinal,
+        ultimaLecturaId: targetDocId,
         actorUid: actor.uid,
       });
-      writePreparedAuditInTransaction(tx, {
-        ...auditPayload,
-        valoresDespues: {
-          ...auditPayload.valoresDespues,
-          reciboNo: recCounter.formattedCode,
-        },
-      });
+      if (canWriteResumen && resumenSnap) {
+        writeResumenDeltaInTransaction(tx, {
+          mes: input.mes,
+          existingSnap: resumenSnap,
+          kwhDelta: billing.kwh,
+          facturadoDelta: billing.montoFinal,
+          ultimaLecturaId: targetDocId,
+          actorUid: actor.uid,
+        });
+      }
+      writePreparedAuditInTransaction(tx, auditPayload);
 
       return {
         consumptionId: targetDocId,
@@ -525,10 +535,15 @@ export async function editConsumptionReading(params: {
   try {
     await runTransaction(db, async (tx) => {
       const refDoc = doc(db, 'consumptions', params.consumption.id);
-      const [snap, resumenSnap] = await Promise.all([
+      const canReadCierres = params.actor.role === 'ADMIN' || params.actor.role === 'TESORERO';
+      const canWriteResumen = params.actor.role !== 'OPERATOR';
+      const [snap, kwhResumenSnap, resumenSnap] = await Promise.all([
         tx.get(refDoc),
-        readResumenSnapInTransaction(tx, params.consumption.mes),
-        assertMonthOpenInTransaction(tx, params.consumption.mes),
+        readKwhResumenSnapInTransaction(tx, params.consumption.mes),
+        canWriteResumen
+          ? readResumenSnapInTransaction(tx, params.consumption.mes)
+          : Promise.resolve(null),
+        canReadCierres ? assertMonthOpenInTransaction(tx, params.consumption.mes) : Promise.resolve(),
       ]);
       if (!snap.exists()) throw new Error('Lectura no encontrada.');
       const current = snap.data() as ConsumptionInput;
@@ -557,13 +572,24 @@ export async function editConsumptionReading(params: {
         descuentoExoneracion: billing.descuentoExoneracion,
       });
 
-      writeResumenDeltaInTransaction(tx, {
+      writeKwhResumenDeltaInTransaction(tx, {
         mes: params.consumption.mes,
-        existingSnap: resumenSnap,
+        existingSnap: kwhResumenSnap,
         kwhDelta,
-        facturadoDelta,
+        ultimaLecturaId: params.consumption.id,
         actorUid: params.actor.uid,
       });
+
+      if (canWriteResumen && resumenSnap) {
+        writeResumenDeltaInTransaction(tx, {
+          mes: params.consumption.mes,
+          existingSnap: resumenSnap,
+          kwhDelta,
+          facturadoDelta,
+          ultimaLecturaId: params.consumption.id,
+          actorUid: params.actor.uid,
+        });
+      }
 
       writePreparedAuditInTransaction(tx, auditPayload);
     });
@@ -595,6 +621,11 @@ export async function annulConsumptionReading(params: {
   if (params.consumption.estadoPago === 'ANULADO') {
     throw new Error('Este recibo ya se encuentra anulado.');
   }
+  if (params.consumption.estadoPago !== 'PENDIENTE') {
+    throw new Error(
+      `Solo se pueden anular recibos en estado PENDIENTE. Si tiene pagos (${params.consumption.estadoPago}), anule primero el cobro en Finanzas para revertir la caja.`
+    );
+  }
 
   const prevHash = await getLatestAuditHash();
   const auditPayload = await prepareAuditLogPayload(
@@ -604,10 +635,11 @@ export async function annulConsumptionReading(params: {
       usuarioEmail: params.actor.email,
       accion: 'ANULAR',
       modulo: 'CONSUMOS',
-      documentoAfectado: `consumptions/${params.consumption.id} (${params.consumption.reciboNo})`,
+      documentoAfectado: `consumptions/${params.consumption.id}`,
       valoresAntes: {
         estadoPago: params.consumption.estadoPago,
         saldo: params.consumption.saldo,
+        reciboNo: params.consumption.reciboNo,
       },
       valoresDespues: {
         estadoPago: 'ANULADO',
@@ -621,8 +653,9 @@ export async function annulConsumptionReading(params: {
   try {
     await runTransaction(db, async (tx) => {
       const refDoc = doc(db, 'consumptions', params.consumption.id);
-      const [snap, resumenSnap] = await Promise.all([
+      const [snap, kwhResumenSnap, resumenSnap] = await Promise.all([
         tx.get(refDoc),
+        readKwhResumenSnapInTransaction(tx, params.consumption.mes),
         readResumenSnapInTransaction(tx, params.consumption.mes),
         assertMonthOpenInTransaction(tx, params.consumption.mes),
       ]);
@@ -631,11 +664,25 @@ export async function annulConsumptionReading(params: {
       if (current.estadoPago === 'ANULADO') {
         throw new Error('Este recibo ya se encuentra anulado.');
       }
+      if (current.estadoPago !== 'PENDIENTE') {
+        throw new Error(
+          `Solo se pueden anular recibos en estado PENDIENTE. Si tiene pagos (${current.estadoPago}), anule primero el cobro en Finanzas para revertir la caja.`
+        );
+      }
       tx.update(refDoc, {
         estadoPago: 'ANULADO',
         saldo: 0,
         motivoAnulacion: params.motivoAnulacion.trim(),
       });
+      if (kwhResumenSnap.exists()) {
+        writeKwhResumenDeltaInTransaction(tx, {
+          mes: current.mes,
+          existingSnap: kwhResumenSnap,
+          kwhDelta: -Number(current.kwh ?? 0),
+          ultimaLecturaId: params.consumption.id,
+          actorUid: params.actor.uid,
+        });
+      }
       writeResumenDeltaInTransaction(tx, {
         mes: current.mes,
         existingSnap: resumenSnap,
@@ -650,7 +697,8 @@ export async function annulConsumptionReading(params: {
       error instanceof Error &&
       (error.message.includes('CERRADO') ||
         error.message.includes('no encontrado') ||
-        error.message.includes('anulado'))
+        error.message.includes('anulado') ||
+        error.message.includes('Solo se pueden'))
     ) {
       throw error;
     }
@@ -676,26 +724,6 @@ export async function collectConsumptionPayment(params: {
 
   const nowLima = getLimaIsoTimestamp();
   const prevHash = await getLatestAuditHash();
-  const auditPayload = await prepareAuditLogPayload(
-    {
-      uid: params.actor.uid,
-      rol: params.actor.role,
-      usuarioEmail: params.actor.email,
-      accion: 'ACTUALIZAR',
-      modulo: 'FINANZAS',
-      documentoAfectado: `consumptions/${params.consumption.id} (${params.consumption.reciboNo})`,
-      valoresAntes: {
-        estadoPago: params.consumption.estadoPago,
-        saldo: params.consumption.saldo,
-      },
-      valoresDespues: {
-        abono,
-        metodoPago: params.metodoPago,
-      },
-    },
-    prevHash
-  );
-
   const cashMonth = getLimaMonthString();
   try {
     return await runTransaction(db, async (tx) => {
@@ -722,6 +750,30 @@ export async function collectConsumptionPayment(params: {
 
       const trCounter = await allocateCounterInTransaction(tx, 'TR');
       const comprobantePago = trCounter.formattedCode;
+
+      const auditPayload = await prepareAuditLogPayload(
+        {
+          uid: params.actor.uid,
+          rol: params.actor.role,
+          usuarioEmail: params.actor.email,
+          accion: 'ACTUALIZAR',
+          modulo: 'FINANZAS',
+          documentoAfectado: `consumptions/${params.consumption.id}`,
+          valoresAntes: {
+            estadoPago: current.estadoPago,
+            saldo: current.saldo,
+            reciboNo: current.reciboNo,
+          },
+          valoresDespues: {
+            abono,
+            metodoPago: params.metodoPago,
+            comprobantePago,
+            nuevoSaldo,
+            nuevoEstado,
+          },
+        },
+        prevHash
+      );
 
       tx.update(refDoc, {
         saldo: nuevoSaldo,
@@ -760,15 +812,7 @@ export async function collectConsumptionPayment(params: {
         actorUid: params.actor.uid,
       });
 
-      writePreparedAuditInTransaction(tx, {
-        ...auditPayload,
-        valoresDespues: {
-          ...auditPayload.valoresDespues,
-          comprobantePago,
-          nuevoSaldo,
-          nuevoEstado,
-        },
-      });
+      writePreparedAuditInTransaction(tx, auditPayload);
 
       return { comprobantePago, nuevoSaldo, nuevoEstado };
     });
@@ -975,6 +1019,7 @@ export async function commitConsumptionsExcelImport(params: {
   // Note: for Excel import, if there are <= 2000 rows, batching 250 in writeBatch requires updating counter only ONCE per batch if rule allowed += N, OR we only allow batching when counter rule permits, OR since rule strictly enforces `currentCount == existing().currentCount + 1`, let's increment counter inside `runTransaction` per chunk? No, `runTransaction` allows multiple ops on DIFFERENT docs, not updating the SAME counter doc 50 times in 1 batch!
   // So for small/medium imports (< 50 rows) `runTransaction` per row takes < 1s; for larger imports, we can run `runTransaction` in controlled concurrency (1 transaction at a time per year so counter doesn't contend) OR batch writes of `consumptions` + a final audit log! Wait: if `runTransaction` runs sequentially per year, 50 rows takes ~2-3s. Let's run sequential `runTransaction` per row (grouped cleanly) so every single `REC-YYYY-MM-NNNN` strictly obeys `firestore.rules` without contention, and if a chunk/row fails, capture the exact row in `failedRows`!
   const currentMonth = getLimaMonthString();
+  let lastCreatedConsumptionId: string | null = null;
 
   for (let idx = 0; idx < params.validRows.length; idx++) {
     const row = params.validRows[idx];
@@ -990,7 +1035,7 @@ export async function commitConsumptionsExcelImport(params: {
     }
 
     try {
-      await registerConsumptionOnline(
+      const created = await registerConsumptionOnline(
         {
           clientId: supply.titularActualId,
           clientName: row.codigoSuministro,
@@ -1011,6 +1056,7 @@ export async function commitConsumptionsExcelImport(params: {
         },
         params.actor
       );
+      lastCreatedConsumptionId = created.consumptionId;
       successCount += 1;
     } catch (err) {
       failedRows.push({
@@ -1022,27 +1068,30 @@ export async function commitConsumptionsExcelImport(params: {
     }
   }
 
-  // Record summary audit entry
-  const summaryBatch = writeBatch(db);
-  const summaryAudit = await prepareAuditLogPayload(
-    {
-      uid: params.actor.uid,
-      rol: params.actor.role,
-      usuarioEmail: params.actor.email,
-      accion: 'CREAR',
-      modulo: 'CONSUMOS',
-      documentoAfectado: `Importación Masiva Lecturas (${nowLima})`,
-      valoresAntes: null,
-      valoresDespues: {
-        totalIntentados: params.validRows.length,
-        exitosos: successCount,
-        errores: failedRows.length,
+  // Record summary audit entry referencing an existing affected document
+  if (lastCreatedConsumptionId) {
+    const summaryBatch = writeBatch(db);
+    const summaryAudit = await prepareAuditLogPayload(
+      {
+        uid: params.actor.uid,
+        rol: params.actor.role,
+        usuarioEmail: params.actor.email,
+        accion: 'CREAR',
+        modulo: 'CONSUMOS',
+        documentoAfectado: `consumptions/${lastCreatedConsumptionId}`,
+        valoresAntes: null,
+        valoresDespues: {
+          importacionMasivaFecha: nowLima,
+          totalIntentados: params.validRows.length,
+          exitosos: successCount,
+          errores: failedRows.length,
+        },
       },
-    },
-    prevHash
-  );
-  writePreparedAuditInBatch(summaryBatch, summaryAudit);
-  await summaryBatch.commit().catch(() => undefined);
+      prevHash
+    );
+    writePreparedAuditInBatch(summaryBatch, summaryAudit);
+    await summaryBatch.commit().catch(() => undefined);
+  }
 
   return { successCount, failedRows };
 }

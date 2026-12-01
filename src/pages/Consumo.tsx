@@ -1335,12 +1335,12 @@ export default function Consumo() {
                                 </Button>
                               )}
 
-                            {!readOnly && canCollectOrAnnul && c.estadoPago !== 'ANULADO' && (
+                            {!readOnly && canCollectOrAnnul && c.estadoPago === 'PENDIENTE' && (
                               <Button
                                 type="button"
                                 variant="ghost"
                                 size="sm"
-                                title="Anular Recibo (nunca borrado)"
+                                title="Anular Recibo (solo pendientes sin cobros)"
                                 onClick={() => setAnnullingConsumption(c)}
                               >
                                 <Ban className="w-4 h-4 text-red-400" />

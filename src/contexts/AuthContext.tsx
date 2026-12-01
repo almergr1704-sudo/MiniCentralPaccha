@@ -388,7 +388,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setMustChangePassword(false);
       setProfile((prev) => (prev ? { ...prev, mustChangePassword: false, actualizadoEn: nowLima } : prev));
 
-      if (userRole) {
+      if (userRole && userRole !== 'FISCALIZADOR') {
         await appendAuditLog({
           uid: currentUser.uid,
           rol: userRole,

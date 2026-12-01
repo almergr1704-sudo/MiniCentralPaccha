@@ -145,7 +145,7 @@ service cloud.firestore {
 
     function isValidConsumption(data) {
       return data.keys().hasAll(['clientId', 'codigoSuministro', 'mes', 'fechaLectura', 'lecturaAnterior', 'lecturaActual', 'kwh', 'montoCalculado', 'saldo', 'estadoPago', 'reciboNo', 'createdByUid'])
-        && data.keys().hasOnly(['clientId', 'codigoSuministro', 'medidorId', 'mes', 'fechaLectura', 'lecturaAnterior', 'lecturaActual', 'reinicioMedidor', 'lecturaMaximaUtilizada', 'kwh', 'montoCalculado', 'saldo', 'estadoPago', 'reciboNo', 'evidenciaUrl', 'evidenciaPath', 'observacion', 'motivoAnulacion', 'esRetroactiva', 'motivoRetroactiva', 'motivoEdicion', 'editedByUid', 'editedAt', 'fechaPago', 'comprobantePago', 'metodoPago', 'montoMora', 'moraPagada', 'exoneradoComite', 'diasExonerados', 'descuentoExoneracion', 'createdByUid'])
+        && data.keys().hasOnly(['clientId', 'codigoSuministro', 'medidorId', 'mes', 'fechaLectura', 'lecturaAnterior', 'lecturaActual', 'reinicioMedidor', 'lecturaMaximaUtilizada', 'kwh', 'montoCalculado', 'saldo', 'estadoPago', 'reciboNo', 'evidenciaUrl', 'evidenciaPath', 'observacion', 'motivoAnulacion', 'esRetroactiva', 'motivoRetroactiva', 'motivoEdicion', 'editedByUid', 'editedAt', 'fechaPago', 'comprobantePago', 'metodoPago', 'montoMora', 'moraPagada', 'exoneradoComite', 'diasExonerados', 'descuentoExoneracion', 'ultimaReversaTxId', 'createdByUid'])
         && isValidId(data.clientId)
         && data.codigoSuministro is string && data.codigoSuministro.matches('^[A-Z0-9-]{3,32}$')
         && (!('medidorId' in data) || isValidId(data.medidorId))
@@ -179,7 +179,18 @@ service cloud.firestore {
         && (!('exoneradoComite' in data) || data.exoneradoComite is bool)
         && (!('diasExonerados' in data) || (data.diasExonerados is int && data.diasExonerados >= 0 && data.diasExonerados <= 31))
         && (!('descuentoExoneracion' in data) || isNonNegNumber(data.descuentoExoneracion))
+        && (!('ultimaReversaTxId' in data) || isValidId(data.ultimaReversaTxId))
         && isValidId(data.createdByUid);
+    }
+
+    function isValidConsumptionReversalTx(rev, consumptionId, deltaSaldo) {
+      return rev.get('esReversa', false) == true
+        && rev.tipo == 'EGRESO'
+        && rev.estado == 'VIGENTE'
+        && ('consumptionId' in rev)
+        && rev.consumptionId == consumptionId
+        && (rev.monto - (deltaSaldo + rev.get('montoMora', 0))) <= 0.01
+        && (rev.monto - (deltaSaldo + rev.get('montoMora', 0))) >= -0.01;
     }
 
     function isValidTransaction(data) {
@@ -226,7 +237,7 @@ service cloud.firestore {
 
     function isValidFine(data) {
       return data.keys().hasAll(['clientId', 'monto', 'motivo', 'estadoPago', 'estadoApelacion', 'fecha', 'createdByUid'])
-        && data.keys().hasOnly(['clientId', 'clientName', 'codigoSuministro', 'meetingId', 'monto', 'saldo', 'montoMora', 'motivo', 'estadoPago', 'estadoApelacion', 'detalleApelacion', 'motivoCondonacion', 'condonadoPorUid', 'fechaPago', 'comprobantePago', 'fecha', 'createdByUid'])
+        && data.keys().hasOnly(['clientId', 'clientName', 'codigoSuministro', 'meetingId', 'monto', 'saldo', 'montoMora', 'motivo', 'estadoPago', 'estadoApelacion', 'detalleApelacion', 'motivoCondonacion', 'condonadoPorUid', 'fechaPago', 'comprobantePago', 'ultimaReversaTxId', 'fecha', 'createdByUid'])
         && isValidId(data.clientId)
         && (!('clientName' in data) || (data.clientName is string && data.clientName.size() <= 200))
         && (!('codigoSuministro' in data) || (data.codigoSuministro is string && data.codigoSuministro.matches('^[A-Z0-9-]{3,32}$')))
@@ -242,8 +253,19 @@ service cloud.firestore {
         && (!('condonadoPorUid' in data) || isValidId(data.condonadoPorUid))
         && (!('fechaPago' in data) || (data.fechaPago is string && data.fechaPago.size() <= 40))
         && (!('comprobantePago' in data) || (data.comprobantePago is string && data.comprobantePago.size() <= 64))
+        && (!('ultimaReversaTxId' in data) || isValidId(data.ultimaReversaTxId))
         && data.fecha is string && data.fecha.size() >= 10 && data.fecha.size() <= 40
         && isValidId(data.createdByUid);
+    }
+
+    function isValidFineReversalTx(rev, fineId, deltaSaldo) {
+      return rev.get('esReversa', false) == true
+        && rev.tipo == 'EGRESO'
+        && rev.estado == 'VIGENTE'
+        && ('fineId' in rev)
+        && rev.fineId == fineId
+        && (rev.monto - (deltaSaldo + rev.get('montoMora', 0))) <= 0.01
+        && (rev.monto - (deltaSaldo + rev.get('montoMora', 0))) >= -0.01;
     }
 
     function isValidTrabajador(data) {
@@ -264,7 +286,7 @@ service cloud.firestore {
 
     function isValidPagoSueldo(data) {
       return data.keys().hasAll(['trabajadorId', 'trabajadorNombreCompleto', 'trabajadorDni', 'trabajadorCargo', 'monto', 'mesPagado', 'fechaPago', 'comprobante', 'estado', 'createdByUid'])
-        && data.keys().hasOnly(['trabajadorId', 'trabajadorNombreCompleto', 'trabajadorDni', 'trabajadorCargo', 'monto', 'mesPagado', 'fechaPago', 'comprobante', 'estado', 'observaciones', 'motivoAnulacion', 'createdByUid'])
+        && data.keys().hasOnly(['trabajadorId', 'trabajadorNombreCompleto', 'trabajadorDni', 'trabajadorCargo', 'monto', 'mesPagado', 'fechaPago', 'comprobante', 'estado', 'observaciones', 'motivoAnulacion', 'ultimaReversaTxId', 'createdByUid'])
         && isValidId(data.trabajadorId)
         && data.trabajadorNombreCompleto is string && data.trabajadorNombreCompleto.size() >= 3 && data.trabajadorNombreCompleto.size() <= 200
         && data.trabajadorDni is string && data.trabajadorDni.matches('^\\d{8}$')
@@ -276,7 +298,18 @@ service cloud.firestore {
         && data.estado in ['VIGENTE', 'ANULADO']
         && (!('observaciones' in data) || (data.observaciones is string && data.observaciones.size() <= 300))
         && (!('motivoAnulacion' in data) || (data.motivoAnulacion is string && data.motivoAnulacion.size() <= 300))
+        && (!('ultimaReversaTxId' in data) || isValidId(data.ultimaReversaTxId))
         && isValidId(data.createdByUid);
+    }
+
+    function isValidPagoSueldoReversalTx(rev, pagoSueldoId, expectedMonto) {
+      return rev.get('esReversa', false) == true
+        && rev.tipo == 'INGRESO'
+        && rev.estado == 'VIGENTE'
+        && ('pagoSueldoId' in rev)
+        && rev.pagoSueldoId == pagoSueldoId
+        && (rev.monto - expectedMonto) <= 0.01
+        && (rev.monto - expectedMonto) >= -0.01;
     }
 
     function isValidCierre(data) {
@@ -298,7 +331,7 @@ service cloud.firestore {
 
     function isValidResumen(data) {
       return data.keys().hasAll(['periodo', 'totalSocios', 'totalUsuarios', 'totalKwh', 'totalRecaudado', 'totalEgresos', 'generadoPorUid', 'fechaGeneracion'])
-        && data.keys().hasOnly(['periodo', 'totalSocios', 'totalUsuarios', 'totalKwh', 'totalRecaudado', 'totalEgresos', 'facturadoMes', 'morosidadPendiente', 'ingresosPorCategoria', 'egresosPorCategoria', 'generadoPorUid', 'fechaGeneracion'])
+        && data.keys().hasOnly(['periodo', 'totalSocios', 'totalUsuarios', 'totalKwh', 'totalRecaudado', 'totalEgresos', 'facturadoMes', 'morosidadPendiente', 'ingresosPorCategoria', 'egresosPorCategoria', 'ultimaLecturaId', 'generadoPorUid', 'fechaGeneracion'])
         && data.periodo is string && data.periodo.size() >= 4 && data.periodo.size() <= 20
         && isNonNegNumber(data.totalSocios)
         && isNonNegNumber(data.totalUsuarios)
@@ -309,6 +342,18 @@ service cloud.firestore {
         && (!('morosidadPendiente' in data) || isNonNegNumber(data.morosidadPendiente))
         && (!('ingresosPorCategoria' in data) || data.ingresosPorCategoria is map)
         && (!('egresosPorCategoria' in data) || data.egresosPorCategoria is map)
+        && (!('ultimaLecturaId' in data) || isValidId(data.ultimaLecturaId))
+        && isValidId(data.generadoPorUid)
+        && data.fechaGeneracion is string && data.fechaGeneracion.size() >= 10 && data.fechaGeneracion.size() <= 40;
+    }
+
+    function isValidKwhResumen(data, kwhResumenId) {
+      return kwhResumenId.matches('^\\d{4}-(0[1-9]|1[0-2])$')
+        && data.keys().hasAll(['periodo', 'totalKwh', 'ultimaLecturaId', 'generadoPorUid', 'fechaGeneracion'])
+        && data.keys().hasOnly(['periodo', 'totalKwh', 'ultimaLecturaId', 'generadoPorUid', 'fechaGeneracion'])
+        && data.periodo == kwhResumenId
+        && isNonNegNumber(data.totalKwh)
+        && isValidId(data.ultimaLecturaId)
         && isValidId(data.generadoPorUid)
         && data.fechaGeneracion is string && data.fechaGeneracion.size() >= 10 && data.fechaGeneracion.size() <= 40;
     }
@@ -380,6 +425,29 @@ service cloud.firestore {
         && (!('backupHashes' in data) || (data.backupHashes is list && data.backupHashes.size() <= 10));
     }
 
+    function isAllowedAuditActionForRole(userRole, action) {
+      return (userRole == 'ADMIN' && action in ['CREAR', 'ACTUALIZAR', 'ANULAR', 'REPORTE', 'LOGIN', 'LOGOUT', 'VER_DATO_SENSIBLE'])
+        || (userRole == 'TESORERO' && action in ['CREAR', 'ACTUALIZAR', 'ANULAR', 'REPORTE', 'LOGIN', 'LOGOUT', 'VER_DATO_SENSIBLE'])
+        || (userRole == 'FISCALIZADOR' && action in ['REPORTE', 'LOGIN', 'LOGOUT', 'VER_DATO_SENSIBLE'])
+        || (userRole == 'OPERATOR' && action in ['CREAR', 'ACTUALIZAR', 'LOGIN', 'LOGOUT'])
+        || (userRole == 'SECRETARIO' && action in ['CREAR', 'ACTUALIZAR', 'LOGIN', 'LOGOUT'])
+        || (userRole == 'VOCAL' && action in ['REPORTE', 'ACTUALIZAR', 'LOGIN', 'LOGOUT']);
+    }
+
+    function affectedDocExistsAfter(docPath) {
+      let parts = docPath.split('/');
+      return (parts.size() == 2
+          && isValidId(parts[0])
+          && isValidId(parts[1])
+          && existsAfter(/databases/$(database)/documents/$(parts[0])/$(parts[1])))
+        || (parts.size() == 4
+          && isValidId(parts[0])
+          && isValidId(parts[1])
+          && isValidId(parts[2])
+          && isValidId(parts[3])
+          && existsAfter(/databases/$(database)/documents/$(parts[0])/$(parts[1])/$(parts[2])/$(parts[3])));
+    }
+
     function isValidAuditLog(data) {
       return data.keys().hasAll(['uid', 'rol', 'accion', 'modulo', 'documentoAfectado', 'valoresAntes', 'valoresDespues', 'fechaLima', 'previousHash', 'hash', 'timestamp'])
         && data.keys().hasOnly(['uid', 'rol', 'usuarioEmail', 'accion', 'modulo', 'documentoAfectado', 'valoresAntes', 'valoresDespues', 'fechaLima', 'previousHash', 'hash', 'timestamp'])
@@ -387,8 +455,10 @@ service cloud.firestore {
         && data.rol == role()
         && (!('usuarioEmail' in data) || (data.usuarioEmail is string && data.usuarioEmail.size() <= 120))
         && data.accion in ['CREAR', 'ACTUALIZAR', 'ANULAR', 'REPORTE', 'LOGIN', 'LOGOUT', 'VER_DATO_SENSIBLE']
+        && isAllowedAuditActionForRole(role(), data.accion)
         && data.modulo in ['AUTH', 'USUARIOS', 'CLIENTES', 'SUMINISTROS', 'MEDIDORES', 'TRABAJADORES', 'CONSUMOS', 'FINANZAS', 'REUNIONES', 'MULTAS', 'REPORTES', 'OBSERVACIONES', 'CONFIGURACION', 'AUDITORIA', 'SISTEMA']
         && data.documentoAfectado is string && data.documentoAfectado.size() >= 1 && data.documentoAfectado.size() <= 200
+        && (!(data.accion in ['CREAR', 'ANULAR']) || affectedDocExistsAfter(data.documentoAfectado))
         && (data.valoresAntes == null || data.valoresAntes is map)
         && (data.valoresDespues == null || data.valoresDespues is map)
         && data.fechaLima is string && data.fechaLima.size() >= 10 && data.fechaLima.size() <= 40
@@ -449,7 +519,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // consumptions: crear ADMIN y OPERATOR; actualizar pago/anulación ADMIN/TESORERO; editar lectura PENDIENTE ADMIN/OPERATOR; nunca borrar
+    // consumptions: crear ADMIN y OPERATOR; actualizar pago/reversa/anulación ADMIN/TESORERO; editar lectura PENDIENTE ADMIN/OPERATOR; nunca borrar
     match /consumptions/{consumptionId} {
       allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR']);
       allow get: if isValidId(consumptionId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'OPERATOR']);
@@ -462,10 +532,27 @@ service cloud.firestore {
         && incoming().createdByUid == existing().createdByUid
         && (
           (hasRole(['ADMIN', 'TESORERO'])
-            && incoming().diff(existing()).affectedKeys().hasOnly(['estadoPago', 'saldo', 'motivoAnulacion', 'observacion', 'fechaPago', 'comprobantePago', 'metodoPago', 'montoMora', 'moraPagada'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['estadoPago', 'saldo', 'motivoAnulacion', 'observacion', 'fechaPago', 'comprobantePago', 'metodoPago', 'montoMora', 'moraPagada', 'ultimaReversaTxId'])
             && (
-              (incoming().estadoPago in ['PARCIAL', 'PAGADO'] && !incoming().diff(existing()).affectedKeys().hasAny(['motivoAnulacion']))
-              || !isMonthClosed(existing().mes)
+              (incoming().estadoPago in ['PARCIAL', 'PAGADO']
+                && existing().estadoPago in ['PENDIENTE', 'PARCIAL']
+                && incoming().saldo < existing().saldo
+                && !incoming().diff(existing()).affectedKeys().hasAny(['motivoAnulacion', 'ultimaReversaTxId'])
+                && (!('fechaPago' in incoming()) || !isMonthClosed(fechaMonth(incoming().fechaPago))))
+              || (existing().estadoPago in ['PAGADO', 'PARCIAL']
+                  && incoming().estadoPago in ['PENDIENTE', 'PARCIAL']
+                  && incoming().saldo > existing().saldo
+                  && !incoming().diff(existing()).affectedKeys().hasAny(['motivoAnulacion'])
+                  && ('ultimaReversaTxId' in incoming())
+                  && isValidId(incoming().ultimaReversaTxId)
+                  && !exists(/databases/$(database)/documents/transactions/$(incoming().ultimaReversaTxId))
+                  && existsAfter(/databases/$(database)/documents/transactions/$(incoming().ultimaReversaTxId))
+                  && isValidConsumptionReversalTx(
+                       getAfter(/databases/$(database)/documents/transactions/$(incoming().ultimaReversaTxId)).data,
+                       consumptionId,
+                       incoming().saldo - existing().saldo
+                     ))
+              || (incoming().estadoPago == 'ANULADO' && existing().estadoPago == 'PENDIENTE' && !isMonthClosed(existing().mes))
             ))
           || (hasRole(['ADMIN', 'OPERATOR'])
             && existing().estadoPago == 'PENDIENTE'
@@ -483,7 +570,11 @@ service cloud.firestore {
         && hasRole(['ADMIN', 'TESORERO'])
         && isValidTransaction(incoming())
         && incoming().createdByUid == request.auth.uid
-        && !isMonthClosed(txMonth(incoming()));
+        && !isMonthClosed(txMonth(incoming()))
+        && (incoming().get('esReversa', false) == false
+            || (('transaccionOrigenId' in incoming())
+                && isValidId(incoming().transaccionOrigenId)
+                && getAfter(/databases/$(database)/documents/transactions/$(incoming().transaccionOrigenId)).data.estado == 'ANULADO'));
       allow update: if isValidId(transactionId)
         && hasRole(['ADMIN', 'TESORERO'])
         && isValidTransaction(incoming())
@@ -505,8 +596,24 @@ service cloud.firestore {
         && hasRole(['ADMIN', 'TESORERO'])
         && isValidPagoSueldo(incoming())
         && incoming().createdByUid == existing().createdByUid
-        && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'observaciones', 'motivoAnulacion'])
-        && !isMonthClosed(fechaMonth(existing().fechaPago));
+        && existing().estado == 'VIGENTE'
+        && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'observaciones', 'motivoAnulacion', 'ultimaReversaTxId'])
+        && !isMonthClosed(fechaMonth(existing().fechaPago))
+        && (
+          (incoming().estado == 'VIGENTE'
+            && !incoming().diff(existing()).affectedKeys().hasAny(['motivoAnulacion', 'ultimaReversaTxId']))
+          || (incoming().estado == 'ANULADO'
+              && ('motivoAnulacion' in incoming()) && incoming().motivoAnulacion is string && incoming().motivoAnulacion.size() >= 5
+              && ('ultimaReversaTxId' in incoming())
+              && isValidId(incoming().ultimaReversaTxId)
+              && !exists(/databases/$(database)/documents/transactions/$(incoming().ultimaReversaTxId))
+              && existsAfter(/databases/$(database)/documents/transactions/$(incoming().ultimaReversaTxId))
+              && isValidPagoSueldoReversalTx(
+                   getAfter(/databases/$(database)/documents/transactions/$(incoming().ultimaReversaTxId)).data,
+                   pagoSueldoId,
+                   existing().monto
+                 ))
+        );
       allow delete: if false;
     }
 
@@ -531,30 +638,54 @@ service cloud.firestore {
 
     match /resumenes/{resumenId} {
       allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'VOCAL']);
-      allow get: if isValidId(resumenId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'VOCAL', 'OPERATOR']);
-      allow create: if isValidId(resumenId) && isValidResumen(incoming()) && incoming().generadoPorUid == request.auth.uid && (
-        hasRole(['ADMIN', 'TESORERO'])
-        || (hasRole(['OPERATOR'])
-            && incoming().totalSocios == 0
-            && incoming().totalUsuarios == 0
-            && incoming().totalRecaudado == 0
-            && incoming().totalEgresos == 0
-            && (!('ingresosPorCategoria' in incoming()) || incoming().ingresosPorCategoria.size() == 0)
-            && (!('egresosPorCategoria' in incoming()) || incoming().egresosPorCategoria.size() == 0))
-      );
-      allow update: if isValidId(resumenId) && isValidResumen(incoming()) && (
-        hasRole(['ADMIN', 'TESORERO'])
-        || (hasRole(['OPERATOR'])
-            && incoming().generadoPorUid == request.auth.uid
-            && incoming().periodo == existing().periodo
-            && incoming().totalSocios == existing().totalSocios
-            && incoming().totalUsuarios == existing().totalUsuarios
-            && incoming().totalRecaudado == existing().totalRecaudado
-            && incoming().totalEgresos == existing().totalEgresos
-            && incoming().get('ingresosPorCategoria', {}) == existing().get('ingresosPorCategoria', {})
-            && incoming().get('egresosPorCategoria', {}) == existing().get('egresosPorCategoria', {})
-            && incoming().get('morosidadPendiente', 0) == existing().get('morosidadPendiente', 0))
-      );
+      allow get: if isValidId(resumenId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'VOCAL']);
+      allow create: if isValidId(resumenId)
+        && hasRole(['ADMIN', 'TESORERO'])
+        && isValidResumen(incoming())
+        && incoming().generadoPorUid == request.auth.uid;
+      allow update: if isValidId(resumenId)
+        && hasRole(['ADMIN', 'TESORERO'])
+        && isValidResumen(incoming())
+        && incoming().generadoPorUid == request.auth.uid;
+      allow delete: if false;
+    }
+
+    // kwhResumenes/{YYYY-MM}: resumen exclusivo de kWh accesible a OPERATOR sin datos financieros
+    match /kwhResumenes/{kwhResumenId} {
+      allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'VOCAL']);
+      allow get: if kwhResumenId.matches('^\\d{4}-(0[1-9]|1[0-2])$')
+        && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'VOCAL', 'OPERATOR']);
+      allow create: if isValidKwhResumen(incoming(), kwhResumenId)
+        && incoming().generadoPorUid == request.auth.uid
+        && !isMonthClosed(kwhResumenId)
+        && (
+          hasRole(['ADMIN', 'TESORERO'])
+          || (hasRole(['OPERATOR'])
+              && !exists(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId))
+              && existsAfter(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId))
+              && getAfter(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId)).data.mes == kwhResumenId
+              && (incoming().totalKwh - getAfter(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId)).data.kwh) <= 0.01
+              && (incoming().totalKwh - getAfter(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId)).data.kwh) >= -0.01)
+        );
+      allow update: if isValidKwhResumen(incoming(), kwhResumenId)
+        && incoming().generadoPorUid == request.auth.uid
+        && !isMonthClosed(kwhResumenId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['totalKwh', 'ultimaLecturaId', 'generadoPorUid', 'fechaGeneracion'])
+        && (
+          hasRole(['ADMIN', 'TESORERO'])
+          || (hasRole(['OPERATOR'])
+              && existsAfter(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId))
+              && getAfter(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId)).data.mes == kwhResumenId
+              && (
+                (!exists(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId))
+                  && (incoming().totalKwh - (existing().totalKwh + getAfter(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId)).data.kwh)) <= 0.01
+                  && (incoming().totalKwh - (existing().totalKwh + getAfter(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId)).data.kwh)) >= -0.01)
+                || (exists(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId))
+                    && get(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId)).data.estadoPago == 'PENDIENTE'
+                    && (incoming().totalKwh - (existing().totalKwh + (getAfter(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId)).data.kwh - get(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId)).data.kwh))) <= 0.01
+                    && (incoming().totalKwh - (existing().totalKwh + (getAfter(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId)).data.kwh - get(/databases/$(database)/documents/consumptions/$(incoming().ultimaLecturaId)).data.kwh))) >= -0.01)
+              ))
+        );
       allow delete: if false;
     }
 
@@ -567,24 +698,68 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // meetings: escribe SECRETARIO (y ADMIN); lee ADMIN/TESORERO/FISCALIZADOR/SECRETARIO
+    // meetings: escribe SECRETARIO (y ADMIN); lee ADMIN/TESORERO/FISCALIZADOR/SECRETARIO; finalización bloqueada si mes CERRADO
     match /meetings/{meetingId} {
       allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'SECRETARIO']);
       allow get: if isValidId(meetingId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'SECRETARIO']);
-      allow create: if isValidId(meetingId) && hasRole(['ADMIN', 'SECRETARIO']) && isValidMeeting(incoming()) && incoming().createdByUid == request.auth.uid;
-      allow update: if isValidId(meetingId) && hasRole(['ADMIN', 'SECRETARIO']) && isValidMeeting(incoming()) && incoming().createdByUid == existing().createdByUid;
+      allow create: if isValidId(meetingId)
+        && hasRole(['ADMIN', 'SECRETARIO'])
+        && isValidMeeting(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && (incoming().estado != 'FINALIZADA' || !isMonthClosed(fechaMonth(incoming().fecha)));
+      allow update: if isValidId(meetingId)
+        && hasRole(['ADMIN', 'SECRETARIO'])
+        && isValidMeeting(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && (incoming().estado != 'FINALIZADA' || !isMonthClosed(fechaMonth(existing().fecha)));
       allow delete: if false;
     }
 
-    // fines: TESORERO cobra, SECRETARIO apela, ADMIN condona y aprueba todo
+    // fines: TESORERO cobra y revierte con tx atómica, SECRETARIO apela, ADMIN condona/rechaza apelación/revierte
     match /fines/{fineId} {
       allow list: if hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'SECRETARIO']);
       allow get: if isValidId(fineId) && hasRole(['ADMIN', 'TESORERO', 'FISCALIZADOR', 'SECRETARIO']);
-      allow create: if isValidId(fineId) && hasRole(['ADMIN', 'SECRETARIO']) && isValidFine(incoming()) && incoming().createdByUid == request.auth.uid;
+      allow create: if isValidId(fineId)
+        && hasRole(['ADMIN', 'SECRETARIO'])
+        && isValidFine(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && !isMonthClosed(fechaMonth(incoming().fecha));
       allow update: if isValidId(fineId) && isValidFine(incoming()) && incoming().createdByUid == existing().createdByUid && (
-        isAdmin()
-        || (hasRole(['TESORERO']) && incoming().diff(existing()).affectedKeys().hasOnly(['estadoPago', 'saldo', 'montoMora', 'fechaPago', 'comprobantePago']) && incoming().estadoPago in ['PENDIENTE', 'PARCIAL', 'PAGADA', 'PAGADO'])
-        || (hasRole(['SECRETARIO']) && incoming().diff(existing()).affectedKeys().hasOnly(['estadoApelacion', 'detalleApelacion', 'estadoPago']) && incoming().estadoPago in ['PENDIENTE', 'APELADA'])
+        (hasRole(['ADMIN', 'TESORERO'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['estadoPago', 'saldo', 'montoMora', 'fechaPago', 'comprobantePago', 'ultimaReversaTxId'])
+          && (
+            (existing().estadoPago in ['PENDIENTE', 'PARCIAL']
+              && incoming().estadoPago in ['PARCIAL', 'PAGADA', 'PAGADO']
+              && incoming().get('saldo', incoming().monto) < existing().get('saldo', existing().monto)
+              && !incoming().diff(existing()).affectedKeys().hasAny(['ultimaReversaTxId'])
+              && (!('fechaPago' in incoming()) || !isMonthClosed(fechaMonth(incoming().fechaPago))))
+            || (existing().estadoPago in ['PARCIAL', 'PAGADA', 'PAGADO']
+                && incoming().estadoPago in ['PENDIENTE', 'PARCIAL']
+                && incoming().get('saldo', incoming().monto) > existing().get('saldo', 0)
+                && ('ultimaReversaTxId' in incoming())
+                && isValidId(incoming().ultimaReversaTxId)
+                && !exists(/databases/$(database)/documents/transactions/$(incoming().ultimaReversaTxId))
+                && existsAfter(/databases/$(database)/documents/transactions/$(incoming().ultimaReversaTxId))
+                && isValidFineReversalTx(
+                     getAfter(/databases/$(database)/documents/transactions/$(incoming().ultimaReversaTxId)).data,
+                     fineId,
+                     incoming().get('saldo', incoming().monto) - existing().get('saldo', 0)
+                   ))
+          ))
+        || (isAdmin()
+            && incoming().estadoPago in ['CONDONADA', 'EXONERADO', 'ANULADO']
+            && !(existing().estadoPago in ['PAGADA', 'PAGADO', 'CONDONADA', 'ANULADO'])
+            && !isMonthClosed(fechaMonth(existing().fecha))
+            && !incoming().diff(existing()).affectedKeys().hasAny(['ultimaReversaTxId']))
+        || (isAdmin()
+            && existing().estadoPago == 'APELADA'
+            && incoming().estadoPago == 'PENDIENTE'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['estadoPago', 'estadoApelacion', 'motivoCondonacion']))
+        || (hasRole(['ADMIN', 'SECRETARIO'])
+            && existing().estadoPago == 'PENDIENTE'
+            && incoming().estadoPago == 'APELADA'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['estadoApelacion', 'detalleApelacion', 'estadoPago'])
+            && !isMonthClosed(fechaMonth(existing().fecha)))
       );
       allow delete: if false;
     }
@@ -602,11 +777,18 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // auditLogs: leer ADMIN/FISCALIZADOR; create autenticados; update/delete SIEMPRE denegados
+    // auditLogs: leer ADMIN/FISCALIZADOR; create exige uid==auth.uid, timestamp==request.time, acción permitida por rol y existsAfter para CREAR/ANULAR
     match /auditLogs/{logId} {
       allow list: if hasRole(['ADMIN', 'FISCALIZADOR']);
       allow get: if isValidId(logId) && hasRole(['ADMIN', 'FISCALIZADOR']);
-      allow create: if isValidId(logId) && isSignedIn() && role() != '' && isValidAuditLog(incoming());
+      allow create: if isValidId(logId)
+        && isSignedIn()
+        && role() != ''
+        && incoming().uid == request.auth.uid
+        && incoming().timestamp == request.time
+        && isAllowedAuditActionForRole(role(), incoming().accion)
+        && (!(incoming().accion in ['CREAR', 'ANULAR']) || affectedDocExistsAfter(incoming().documentoAfectado))
+        && isValidAuditLog(incoming());
       allow update, delete: if false;
     }
 

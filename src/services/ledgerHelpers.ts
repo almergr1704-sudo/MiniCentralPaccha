@@ -1,7 +1,7 @@
 import { DocumentSnapshot, doc, Transaction } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { getLimaDateString, getLimaIsoTimestamp } from '../lib/timezone';
-import { ResumenSchema } from '../schemas';
+import { KwhResumenSchema, ResumenSchema } from '../schemas';
 
 /**
  * Checks whether a YYYY-MM month is closed inside a Firestore runTransaction.
@@ -26,6 +26,49 @@ export async function readResumenSnapInTransaction(
   return tx.get(doc(db, 'resumenes', mes));
 }
 
+export async function readKwhResumenSnapInTransaction(
+  tx: Transaction,
+  mes: string
+): Promise<DocumentSnapshot> {
+  return tx.get(doc(db, 'kwhResumenes', mes));
+}
+
+export function writeKwhResumenDeltaInTransaction(
+  tx: Transaction,
+  params: {
+    mes: string;
+    existingSnap: DocumentSnapshot;
+    kwhDelta: number;
+    ultimaLecturaId: string;
+    actorUid: string;
+  }
+): void {
+  const ref = doc(db, 'kwhResumenes', params.mes);
+  const existing = params.existingSnap.exists() ? params.existingSnap.data() : null;
+  const nowLima = getLimaIsoTimestamp();
+  const currentKwh = Number(existing?.totalKwh ?? 0);
+  const nextKwh = Math.max(0, Number((currentKwh + params.kwhDelta).toFixed(2)));
+
+  if (existing) {
+    tx.update(ref, {
+      totalKwh: nextKwh,
+      ultimaLecturaId: params.ultimaLecturaId,
+      generadoPorUid: params.actorUid,
+      fechaGeneracion: nowLima,
+    });
+    return;
+  }
+
+  const parsed = KwhResumenSchema.parse({
+    periodo: params.mes,
+    totalKwh: nextKwh,
+    ultimaLecturaId: params.ultimaLecturaId,
+    generadoPorUid: params.actorUid,
+    fechaGeneracion: nowLima,
+  });
+  tx.set(ref, parsed);
+}
+
 export function writeResumenDeltaInTransaction(
   tx: Transaction,
   params: {
@@ -39,11 +82,28 @@ export function writeResumenDeltaInTransaction(
     totalSocios?: number;
     totalUsuarios?: number;
     morosidadPendiente?: number;
+    ultimaLecturaId?: string;
+    omitFacturadoMes?: boolean;
     actorUid: string;
   }
 ): void {
   const ref = doc(db, 'resumenes', params.mes);
   const existing = params.existingSnap.exists() ? params.existingSnap.data() : null;
+  const nowLima = getLimaIsoTimestamp();
+
+  // OPERATOR isolation: only update totalKwh + ultimaLecturaId + audit stamps when existing doc exists;
+  // never read-modify-write or touch facturadoMes or monetary fields.
+  if (params.omitFacturadoMes && existing) {
+    const currentKwh = Number(existing.totalKwh ?? 0);
+    const nextKwh = Math.max(0, Number((currentKwh + (params.kwhDelta ?? 0)).toFixed(2)));
+    tx.update(ref, {
+      totalKwh: nextKwh,
+      ...(params.ultimaLecturaId ? { ultimaLecturaId: params.ultimaLecturaId } : {}),
+      generadoPorUid: params.actorUid,
+      fechaGeneracion: nowLima,
+    });
+    return;
+  }
 
   const currentIngresos = Number(existing?.totalRecaudado ?? 0);
   const currentEgresos = Number(existing?.totalEgresos ?? 0);
@@ -86,16 +146,24 @@ export function writeResumenDeltaInTransaction(
     totalKwh: Math.max(0, Number((currentKwh + (params.kwhDelta ?? 0)).toFixed(2))),
     totalRecaudado: Math.max(0, Number((currentIngresos + (params.ingresoDelta ?? 0)).toFixed(2))),
     totalEgresos: Math.max(0, Number((currentEgresos + (params.egresoDelta ?? 0)).toFixed(2))),
-    facturadoMes: Math.max(0, Number((currentFacturado + (params.facturadoDelta ?? 0)).toFixed(2))),
+    ...(!params.omitFacturadoMes
+      ? {
+          facturadoMes: Math.max(
+            0,
+            Number((currentFacturado + (params.facturadoDelta ?? 0)).toFixed(2))
+          ),
+        }
+      : {}),
     ...(params.morosidadPendiente !== undefined
       ? { morosidadPendiente: Math.max(0, Number(params.morosidadPendiente.toFixed(2))) }
       : existing?.morosidadPendiente !== undefined
         ? { morosidadPendiente: Number(existing.morosidadPendiente) }
         : {}),
+    ...(params.ultimaLecturaId ? { ultimaLecturaId: params.ultimaLecturaId } : {}),
     ingresosPorCategoria,
     egresosPorCategoria,
     generadoPorUid: params.actorUid,
-    fechaGeneracion: getLimaIsoTimestamp(),
+    fechaGeneracion: nowLima,
   });
 
   tx.set(ref, nextResumen);

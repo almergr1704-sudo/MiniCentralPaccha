@@ -171,26 +171,6 @@ export async function collectConsumptionInFinanzas(params: {
   const nowLima = getLimaIsoTimestamp();
   const cashMonth = getLimaMonthString();
   const prevHash = await getLatestAuditHash();
-  const auditPayload = await prepareAuditLogPayload(
-    {
-      uid: params.actor.uid,
-      rol: params.actor.role,
-      usuarioEmail: params.actor.email,
-      accion: 'ACTUALIZAR',
-      modulo: 'FINANZAS',
-      documentoAfectado: `consumptions/${params.consumption.id} (${params.consumption.reciboNo})`,
-      valoresAntes: {
-        estadoPago: params.consumption.estadoPago,
-        saldo: params.consumption.saldo,
-      },
-      valoresDespues: {
-        abonoCapital: abono,
-        montoMora: mora,
-        metodoPago: params.metodoPago,
-      },
-    },
-    prevHash
-  );
 
   try {
     return await runTransaction(db, async (tx) => {
@@ -209,7 +189,7 @@ export async function collectConsumptionInFinanzas(params: {
       }
       if (abono > Number(current.saldo) + 0.001) {
         throw new Error(
-          `El abono (S/ ${abono.toFixed(2)}) excede el saldo pendiente (S/ ${Number(current.saldo).toFixed(2)}).`
+          `El monto (S/ ${abono.toFixed(2)}) excede el saldo pendiente (S/ ${Number(current.saldo).toFixed(2)}).`
         );
       }
 
@@ -220,6 +200,32 @@ export async function collectConsumptionInFinanzas(params: {
 
       const trCounter = await allocateCounterInTransaction(tx, 'TR');
       const comprobantePago = trCounter.formattedCode;
+
+      const auditPayload = await prepareAuditLogPayload(
+        {
+          uid: params.actor.uid,
+          rol: params.actor.role,
+          usuarioEmail: params.actor.email,
+          accion: 'ACTUALIZAR',
+          modulo: 'FINANZAS',
+          documentoAfectado: `consumptions/${params.consumption.id}`,
+          valoresAntes: {
+            estadoPago: current.estadoPago,
+            saldo: current.saldo,
+            reciboNo: current.reciboNo,
+          },
+          valoresDespues: {
+            abonoCapital: abono,
+            montoMora: mora,
+            metodoPago: params.metodoPago,
+            comprobantePago,
+            nuevoSaldo,
+            nuevoEstado,
+            totalCobrado,
+          },
+        },
+        prevHash
+      );
 
       tx.update(refDoc, {
         saldo: nuevoSaldo,
@@ -264,16 +270,7 @@ export async function collectConsumptionInFinanzas(params: {
         actorUid: params.actor.uid,
       });
 
-      writePreparedAuditInTransaction(tx, {
-        ...auditPayload,
-        valoresDespues: {
-          ...auditPayload.valoresDespues,
-          comprobantePago,
-          nuevoSaldo,
-          nuevoEstado,
-          totalCobrado,
-        },
-      });
+      writePreparedAuditInTransaction(tx, auditPayload);
 
       return { comprobantePago, nuevoSaldo, nuevoEstado, totalCobrado };
     });
@@ -317,26 +314,6 @@ export async function collectFinePayment(params: {
   const nowLima = getLimaIsoTimestamp();
   const cashMonth = getLimaMonthString();
   const prevHash = await getLatestAuditHash();
-  const auditPayload = await prepareAuditLogPayload(
-    {
-      uid: params.actor.uid,
-      rol: params.actor.role,
-      usuarioEmail: params.actor.email,
-      accion: 'ACTUALIZAR',
-      modulo: 'MULTAS',
-      documentoAfectado: `fines/${params.fine.id}`,
-      valoresAntes: {
-        estadoPago: params.fine.estadoPago,
-        saldo: params.fine.saldo ?? params.fine.monto,
-      },
-      valoresDespues: {
-        abonoCapital: abono,
-        montoMora: mora,
-        metodoPago: params.metodoPago,
-      },
-    },
-    prevHash
-  );
 
   try {
     return await runTransaction(db, async (tx) => {
@@ -366,6 +343,31 @@ export async function collectFinePayment(params: {
 
       const counter = await allocateCounterInTransaction(tx, 'TR');
       const comprobantePago = counter.formattedCode;
+
+      const auditPayload = await prepareAuditLogPayload(
+        {
+          uid: params.actor.uid,
+          rol: params.actor.role,
+          usuarioEmail: params.actor.email,
+          accion: 'ACTUALIZAR',
+          modulo: 'MULTAS',
+          documentoAfectado: `fines/${params.fine.id}`,
+          valoresAntes: {
+            estadoPago: current.estadoPago,
+            saldo: currentSaldo,
+          },
+          valoresDespues: {
+            abonoCapital: abono,
+            montoMora: mora,
+            metodoPago: params.metodoPago,
+            comprobantePago,
+            nuevoSaldo,
+            nuevoEstado,
+            totalCobrado,
+          },
+        },
+        prevHash
+      );
 
       tx.update(fineRef, {
         saldo: nuevoSaldo,
@@ -411,16 +413,7 @@ export async function collectFinePayment(params: {
         actorUid: params.actor.uid,
       });
 
-      writePreparedAuditInTransaction(tx, {
-        ...auditPayload,
-        valoresDespues: {
-          ...auditPayload.valoresDespues,
-          comprobantePago,
-          nuevoSaldo,
-          nuevoEstado,
-          totalCobrado,
-        },
-      });
+      writePreparedAuditInTransaction(tx, auditPayload);
 
       return { comprobantePago, nuevoSaldo, nuevoEstado, totalCobrado };
     });
@@ -471,31 +464,33 @@ export async function recordManualTransaction(params: {
   const cashMonth = getLimaMonthString();
   const txRef = doc(collection(db, 'transactions'));
   const prevHash = await getLatestAuditHash();
-  const auditPayload = await prepareAuditLogPayload(
-    {
-      uid: params.actor.uid,
-      rol: params.actor.role,
-      usuarioEmail: params.actor.email,
-      accion: 'CREAR',
-      modulo: 'FINANZAS',
-      documentoAfectado: `transactions/${txRef.id}`,
-      valoresAntes: null,
-      valoresDespues: {
-        tipo: params.tipo,
-        categoria: params.categoria,
-        monto: amount,
-        esAdelanto: Boolean(params.esAdelanto),
-        codigoSuministro: params.codigoSuministro || null,
-      },
-    },
-    prevHash
-  );
 
   try {
     return await runTransaction(db, async (tx) => {
       await assertMonthOpenInTransaction(tx, cashMonth);
       const resumenSnap = await readResumenSnapInTransaction(tx, cashMonth);
       const counter = await allocateCounterInTransaction(tx, 'TR');
+
+      const auditPayload = await prepareAuditLogPayload(
+        {
+          uid: params.actor.uid,
+          rol: params.actor.role,
+          usuarioEmail: params.actor.email,
+          accion: 'CREAR',
+          modulo: 'FINANZAS',
+          documentoAfectado: `transactions/${txRef.id}`,
+          valoresAntes: null,
+          valoresDespues: {
+            tipo: params.tipo,
+            categoria: params.categoria,
+            monto: amount,
+            esAdelanto: Boolean(params.esAdelanto),
+            codigoSuministro: params.codigoSuministro || null,
+            comprobante: counter.formattedCode,
+          },
+        },
+        prevHash
+      );
 
       const parsedTx = TransactionSchema.parse({
         tipo: params.tipo,
@@ -525,14 +520,7 @@ export async function recordManualTransaction(params: {
         actorUid: params.actor.uid,
       });
 
-      writePreparedAuditInTransaction(tx, {
-        ...auditPayload,
-        documentoAfectado: `transactions/${txRef.id} (${counter.formattedCode})`,
-        valoresDespues: {
-          ...auditPayload.valoresDespues,
-          comprobante: counter.formattedCode,
-        },
-      });
+      writePreparedAuditInTransaction(tx, auditPayload);
 
       return { transactionId: txRef.id, comprobante: counter.formattedCode };
     });
@@ -566,29 +554,9 @@ export async function annulTransactionWithReversal(params: {
   const origMonth =
     params.transaction.mes || params.transaction.fecha.slice(0, 7);
   const nowLima = getLimaIsoTimestamp();
-  const reversalRef = doc(collection(db, 'transactions'));
+  const reversalId = `REV_${params.transaction.id}`;
+  const reversalRef = doc(db, 'transactions', reversalId);
   const prevHash = await getLatestAuditHash();
-  const auditPayload = await prepareAuditLogPayload(
-    {
-      uid: params.actor.uid,
-      rol: params.actor.role,
-      usuarioEmail: params.actor.email,
-      accion: 'ANULAR',
-      modulo: 'FINANZAS',
-      documentoAfectado: `transactions/${params.transaction.id} (${params.transaction.comprobante})`,
-      valoresAntes: {
-        estado: params.transaction.estado,
-        tipo: params.transaction.tipo,
-        monto: params.transaction.monto,
-      },
-      valoresDespues: {
-        estado: 'ANULADO',
-        motivoAnulacion: params.motivoAnulacion.trim(),
-        reversalTransactionId: reversalRef.id,
-      },
-    },
-    prevHash
-  );
 
   try {
     return await runTransaction(db, async (tx) => {
@@ -605,7 +573,42 @@ export async function annulTransactionWithReversal(params: {
         throw new Error('Esta transacción ya fue anulada.');
       }
 
+      // Read linked origin documents BEFORE any writes (counters or updates)
+      const consRef = current.consumptionId ? doc(db, 'consumptions', current.consumptionId) : null;
+      const fineRef = current.fineId ? doc(db, 'fines', current.fineId) : null;
+      const pagoRef = current.pagoSueldoId ? doc(db, 'pagosSueldos', current.pagoSueldoId) : null;
+
+      const [consSnap, fineSnap, pagoSnap] = await Promise.all([
+        consRef ? tx.get(consRef) : Promise.resolve(null),
+        fineRef ? tx.get(fineRef) : Promise.resolve(null),
+        pagoRef ? tx.get(pagoRef) : Promise.resolve(null),
+      ]);
+
       const counter = await allocateCounterInTransaction(tx, 'TR');
+
+      const auditPayload = await prepareAuditLogPayload(
+        {
+          uid: params.actor.uid,
+          rol: params.actor.role,
+          usuarioEmail: params.actor.email,
+          accion: 'ANULAR',
+          modulo: 'FINANZAS',
+          documentoAfectado: `transactions/${params.transaction.id}`,
+          valoresAntes: {
+            estado: current.estado,
+            tipo: current.tipo,
+            monto: current.monto,
+            comprobante: current.comprobante,
+          },
+          valoresDespues: {
+            estado: 'ANULADO',
+            motivoAnulacion: params.motivoAnulacion.trim(),
+            reversalTransactionId: reversalRef.id,
+            reversalComprobante: counter.formattedCode,
+          },
+        },
+        prevHash
+      );
 
       tx.update(origRef, {
         estado: 'ANULADO',
@@ -626,6 +629,9 @@ export async function annulTransactionWithReversal(params: {
         ...(current.destinatario ? { destinatario: current.destinatario } : {}),
         ...(current.clientId ? { clientId: current.clientId } : {}),
         ...(current.codigoSuministro ? { codigoSuministro: current.codigoSuministro } : {}),
+        ...(current.consumptionId ? { consumptionId: current.consumptionId } : {}),
+        ...(current.fineId ? { fineId: current.fineId } : {}),
+        ...(current.pagoSueldoId ? { pagoSueldoId: current.pagoSueldoId } : {}),
         comprobante: counter.formattedCode,
         metodoPago: current.metodoPago,
         conciliado: true,
@@ -637,6 +643,76 @@ export async function annulTransactionWithReversal(params: {
       });
       tx.set(reversalRef, reversalTx);
 
+      // Restore linked consumption balance & state when reverting a payment
+      if (consRef && consSnap?.exists()) {
+        const consData = consSnap.data() as ConsumptionInput;
+        if (consData.estadoPago !== 'ANULADO') {
+          const principalReverted = Math.max(
+            0,
+            Number((Number(current.monto) - Number(current.montoMora ?? 0)).toFixed(2))
+          );
+          const restoredSaldo = Math.min(
+            Number(consData.montoCalculado),
+            Number((Number(consData.saldo ?? 0) + principalReverted).toFixed(2))
+          );
+          const restoredEstado: 'PENDIENTE' | 'PARCIAL' =
+            restoredSaldo >= Number(consData.montoCalculado) - 0.001 ? 'PENDIENTE' : 'PARCIAL';
+          const restoredMoraPagada = Math.max(
+            0,
+            Number((Number(consData.moraPagada ?? 0) - Number(current.montoMora ?? 0)).toFixed(2))
+          );
+          tx.update(consRef, {
+            saldo: restoredSaldo,
+            estadoPago: restoredEstado,
+            ultimaReversaTxId: reversalId,
+            ...(current.montoMora || consData.moraPagada !== undefined
+              ? { moraPagada: restoredMoraPagada }
+              : {}),
+          });
+        }
+      }
+
+      // Restore linked fine balance & state when reverting a fine payment (enforced with ultimaReversaTxId)
+      if (fineRef && fineSnap?.exists()) {
+        const fineData = fineSnap.data() as FineRecord;
+        if (!['CONDONADA', 'EXONERADO', 'ANULADO'].includes(fineData.estadoPago)) {
+          const principalReverted = Math.max(
+            0,
+            Number((Number(current.monto) - Number(current.montoMora ?? 0)).toFixed(2))
+          );
+          const restoredSaldo = Math.min(
+            Number(fineData.monto),
+            Number((Number(fineData.saldo ?? 0) + principalReverted).toFixed(2))
+          );
+          const restoredEstado: 'PENDIENTE' | 'PARCIAL' =
+            restoredSaldo >= Number(fineData.monto) - 0.001 ? 'PENDIENTE' : 'PARCIAL';
+          const restoredMora = Math.max(
+            0,
+            Number((Number(fineData.montoMora ?? 0) - Number(current.montoMora ?? 0)).toFixed(2))
+          );
+          tx.update(fineRef, {
+            saldo: restoredSaldo,
+            estadoPago: restoredEstado,
+            ultimaReversaTxId: reversalId,
+            ...(current.montoMora || fineData.montoMora !== undefined
+              ? { montoMora: restoredMora }
+              : {}),
+          });
+        }
+      }
+
+      // Mark linked salary slip as ANULADO when reverting a salary expense (enforced with ultimaReversaTxId)
+      if (pagoRef && pagoSnap?.exists()) {
+        const pagoData = pagoSnap.data() as { estado?: string };
+        if (pagoData.estado !== 'ANULADO') {
+          tx.update(pagoRef, {
+            estado: 'ANULADO',
+            motivoAnulacion: params.motivoAnulacion.trim(),
+            ultimaReversaTxId: reversalId,
+          });
+        }
+      }
+
       // Subtract the annulled transaction from monthly summary
       writeResumenDeltaInTransaction(tx, {
         mes: origMonth,
@@ -647,13 +723,7 @@ export async function annulTransactionWithReversal(params: {
         actorUid: params.actor.uid,
       });
 
-      writePreparedAuditInTransaction(tx, {
-        ...auditPayload,
-        valoresDespues: {
-          ...auditPayload.valoresDespues,
-          reversalComprobante: counter.formattedCode,
-        },
-      });
+      writePreparedAuditInTransaction(tx, auditPayload);
 
       return { reversalId: reversalRef.id, reversalComprobante: counter.formattedCode };
     });
@@ -731,30 +801,34 @@ export async function createObservation(
   });
 
   const refDoc = doc(collection(db, 'observaciones'));
-  const prevHash = await getLatestAuditHash();
-  const auditPayload = await prepareAuditLogPayload(
-    {
-      uid: actor.uid,
-      rol: actor.role,
-      usuarioEmail: actor.email,
-      accion: 'CREAR',
-      modulo: 'OBSERVACIONES',
-      documentoAfectado: `observaciones/${refDoc.id}`,
-      valoresAntes: null,
-      valoresDespues: {
-        titulo: payload.titulo,
-        moduloAfectado: payload.moduloAfectado,
-        referenciaId: payload.referenciaId || null,
-        severidad: payload.severidad,
-      },
-    },
-    prevHash
-  );
+  const canAuditWrite = actor.role !== 'FISCALIZADOR';
+  const auditPayload = canAuditWrite
+    ? await prepareAuditLogPayload(
+        {
+          uid: actor.uid,
+          rol: actor.role,
+          usuarioEmail: actor.email,
+          accion: 'CREAR',
+          modulo: 'OBSERVACIONES',
+          documentoAfectado: `observaciones/${refDoc.id}`,
+          valoresAntes: null,
+          valoresDespues: {
+            titulo: payload.titulo,
+            moduloAfectado: payload.moduloAfectado,
+            referenciaId: payload.referenciaId || null,
+            severidad: payload.severidad,
+          },
+        },
+        await getLatestAuditHash()
+      )
+    : null;
 
   try {
     const batch = writeBatch(db);
     batch.set(refDoc, payload);
-    writePreparedAuditInBatch(batch, auditPayload);
+    if (auditPayload) {
+      writePreparedAuditInBatch(batch, auditPayload);
+    }
     await batch.commit();
     return refDoc.id;
   } catch (error) {
@@ -768,23 +842,25 @@ export async function updateObservationResponse(params: {
   respuestaAdmin: string;
   actor: ActorInfo;
 }): Promise<void> {
-  const prevHash = await getLatestAuditHash();
-  const auditPayload = await prepareAuditLogPayload(
-    {
-      uid: params.actor.uid,
-      rol: params.actor.role,
-      usuarioEmail: params.actor.email,
-      accion: 'ACTUALIZAR',
-      modulo: 'OBSERVACIONES',
-      documentoAfectado: `observaciones/${params.observacion.id}`,
-      valoresAntes: { estado: params.observacion.estado },
-      valoresDespues: {
-        estado: params.estado,
-        respuestaAdmin: params.respuestaAdmin.trim(),
-      },
-    },
-    prevHash
-  );
+  const canAuditWrite = params.actor.role !== 'FISCALIZADOR';
+  const auditPayload = canAuditWrite
+    ? await prepareAuditLogPayload(
+        {
+          uid: params.actor.uid,
+          rol: params.actor.role,
+          usuarioEmail: params.actor.email,
+          accion: 'ACTUALIZAR',
+          modulo: 'OBSERVACIONES',
+          documentoAfectado: `observaciones/${params.observacion.id}`,
+          valoresAntes: { estado: params.observacion.estado },
+          valoresDespues: {
+            estado: params.estado,
+            respuestaAdmin: params.respuestaAdmin.trim(),
+          },
+        },
+        await getLatestAuditHash()
+      )
+    : null;
 
   try {
     const batch = writeBatch(db);
@@ -792,7 +868,9 @@ export async function updateObservationResponse(params: {
       estado: params.estado,
       respuestaAdmin: params.respuestaAdmin.trim(),
     });
-    writePreparedAuditInBatch(batch, auditPayload);
+    if (auditPayload) {
+      writePreparedAuditInBatch(batch, auditPayload);
+    }
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `observaciones/${params.observacion.id}`);

@@ -12,7 +12,7 @@ import {
 } from 'firebase/firestore';
 import { z } from 'zod';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { getLimaDateParts, getLimaIsoTimestamp } from '../lib/timezone';
+import { getLimaDateParts, getLimaIsoTimestamp, getLimaMonthString } from '../lib/timezone';
 import { buildUnjustifiedAbsenceFines } from '../lib/billing';
 import { AttendanceStatusEnum, FineSchema, MeetingSchema } from '../schemas';
 import {
@@ -28,6 +28,7 @@ import {
   SupplyInfoRecord,
 } from './clientsService';
 import { FineRecord } from './finanzasService';
+import { assertMonthOpenInTransaction } from './ledgerHelpers';
 
 export type MeetingRecord = z.infer<typeof MeetingSchema> & { id: string };
 export type AttendanceStatus = z.infer<typeof AttendanceStatusEnum>;
@@ -247,8 +248,16 @@ export async function finalizeMeetingTransaction(params: {
   );
 
   try {
+    const meetingMonth = params.meeting.fecha.slice(0, 7);
+    const fineMonth = getLimaMonthString();
     return await runTransaction(db, async (tx) => {
       const meetingRef = doc(db, 'meetings', params.meeting.id);
+      if (params.actor.role === 'ADMIN' || params.actor.role === 'TESORERO') {
+        await assertMonthOpenInTransaction(tx, meetingMonth);
+        if (fineSpecs.length > 0 && fineMonth !== meetingMonth) {
+          await assertMonthOpenInTransaction(tx, fineMonth);
+        }
+      }
       const snap = await tx.get(meetingRef);
       if (!snap.exists()) throw new Error('Asamblea no encontrada.');
       if (snap.data().estado === 'FINALIZADA') {
@@ -284,7 +293,9 @@ export async function finalizeMeetingTransaction(params: {
       return { generatedFinesCount: fineSpecs.length };
     });
   } catch (error) {
-    if (error instanceof Error && error.message.includes('finalizada')) throw error;
+    if (error instanceof Error && (error.message.includes('finalizada') || error.message.includes('CERRADO'))) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.WRITE, `meetings/${params.meeting.id}`);
   }
 }
@@ -401,6 +412,10 @@ export async function condoneFine(params: {
       const fineRef = doc(db, 'fines', params.fine.id);
       const snap = await tx.get(fineRef);
       if (!snap.exists()) throw new Error('Multa no encontrada.');
+      const fineMonth = String(snap.data().fecha || '').slice(0, 7);
+      if (fineMonth) {
+        await assertMonthOpenInTransaction(tx, fineMonth);
+      }
       const curState = String(snap.data().estadoPago || '');
       if (['PAGADA', 'PAGADO', 'CONDONADA', 'ANULADO'].includes(curState)) {
         throw new Error(`No se puede condonar una multa en estado ${curState}.`);
@@ -418,7 +433,9 @@ export async function condoneFine(params: {
   } catch (error) {
     if (
       error instanceof Error &&
-      (error.message.includes('No se puede') || error.message.includes('no encontrada'))
+      (error.message.includes('No se puede') ||
+        error.message.includes('no encontrada') ||
+        error.message.includes('CERRADO'))
     ) {
       throw error;
     }

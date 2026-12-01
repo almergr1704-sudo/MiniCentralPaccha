@@ -119,6 +119,7 @@
         "exoneradoComite": { "type": "boolean" },
         "diasExonerados": { "type": "number" },
         "descuentoExoneracion": { "type": "number" },
+        "ultimaReversaTxId": { "type": "string", "maxLength": 128 },
         "createdByUid": { "type": "string", "maxLength": 128 }
       },
       "required": ["clientId", "codigoSuministro", "mes", "fechaLectura", "lecturaAnterior", "lecturaActual", "kwh", "montoCalculado", "saldo", "estadoPago", "reciboNo", "createdByUid"]
@@ -191,6 +192,7 @@
         "condonadoPorUid": { "type": "string", "maxLength": 128 },
         "fechaPago": { "type": "string", "maxLength": 40 },
         "comprobantePago": { "type": "string", "maxLength": 64 },
+        "ultimaReversaTxId": { "type": "string", "maxLength": 128 },
         "fecha": { "type": "string", "maxLength": 40 },
         "createdByUid": { "type": "string", "maxLength": 128 }
       },
@@ -231,6 +233,7 @@
         "estado": { "type": "string", "enum": ["VIGENTE", "ANULADO"] },
         "observaciones": { "type": "string", "maxLength": 300 },
         "motivoAnulacion": { "type": "string", "maxLength": 300 },
+        "ultimaReversaTxId": { "type": "string", "maxLength": 128 },
         "createdByUid": { "type": "string", "maxLength": 128 }
       },
       "required": ["trabajadorId", "trabajadorNombreCompleto", "trabajadorDni", "trabajadorCargo", "monto", "mesPagado", "fechaPago", "comprobante", "estado", "createdByUid"]
@@ -289,10 +292,24 @@
         "morosidadPendiente": { "type": "number" },
         "ingresosPorCategoria": { "type": "object" },
         "egresosPorCategoria": { "type": "object" },
+        "ultimaLecturaId": { "type": "string", "maxLength": 128 },
         "generadoPorUid": { "type": "string", "maxLength": 128 },
         "fechaGeneracion": { "type": "string", "maxLength": 40 }
       },
       "required": ["periodo", "totalSocios", "totalUsuarios", "totalKwh", "totalRecaudado", "totalEgresos", "generadoPorUid", "fechaGeneracion"]
+    },
+    "KwhResumen": {
+      "title": "KwhResumen",
+      "description": "Resúmenes mensuales exclusivos de kWh consumidos sin datos financieros",
+      "type": "object",
+      "properties": {
+        "periodo": { "type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])$" },
+        "totalKwh": { "type": "number" },
+        "ultimaLecturaId": { "type": "string", "maxLength": 128 },
+        "generadoPorUid": { "type": "string", "maxLength": 128 },
+        "fechaGeneracion": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["periodo", "totalKwh", "ultimaLecturaId", "generadoPorUid", "fechaGeneracion"]
     },
     "Observacion": {
       "title": "Observacion",
@@ -446,6 +463,10 @@
     "/resumenes/{resumenId}": {
       "schema": { "$ref": "#/entities/Resumen" },
       "description": "Resúmenes consolidados"
+    },
+    "/kwhResumenes/{kwhResumenId}": {
+      "schema": { "$ref": "#/entities/KwhResumen" },
+      "description": "Resúmenes mensuales exclusivos de consumo kWh"
     },
     "/observaciones/{observacionId}": {
       "schema": { "$ref": "#/entities/Observacion" },

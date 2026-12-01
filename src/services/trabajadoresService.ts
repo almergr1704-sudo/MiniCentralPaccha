@@ -257,31 +257,33 @@ export async function payWorkerSalaryTransaction(params: {
   const nombreCompleto = `${params.trabajador.nombres} ${params.trabajador.apellidos}`.trim();
 
   const prevHash = await getLatestAuditHash();
-  const auditPayload = await prepareAuditLogPayload(
-    {
-      uid: params.actor.uid,
-      rol: params.actor.role,
-      usuarioEmail: params.actor.email,
-      accion: 'CREAR',
-      modulo: 'TRABAJADORES',
-      documentoAfectado: `pagosSueldos/${pagoRef.id}`,
-      valoresAntes: null,
-      valoresDespues: {
-        trabajadorId: params.trabajador.id,
-        trabajadorNombreCompleto: nombreCompleto,
-        mesPagado: params.mesPagado,
-        monto: amount,
-        metodoPago: params.metodoPago,
-      },
-    },
-    prevHash
-  );
 
   try {
     return await runTransaction(db, async (tx) => {
       await assertMonthOpenInTransaction(tx, cashMonth);
       const resumenSnap = await readResumenSnapInTransaction(tx, cashMonth);
       const counter = await allocateCounterInTransaction(tx, 'TR');
+
+      const auditPayload = await prepareAuditLogPayload(
+        {
+          uid: params.actor.uid,
+          rol: params.actor.role,
+          usuarioEmail: params.actor.email,
+          accion: 'CREAR',
+          modulo: 'TRABAJADORES',
+          documentoAfectado: `pagosSueldos/${pagoRef.id}`,
+          valoresAntes: null,
+          valoresDespues: {
+            trabajadorId: params.trabajador.id,
+            trabajadorNombreCompleto: nombreCompleto,
+            mesPagado: params.mesPagado,
+            monto: amount,
+            metodoPago: params.metodoPago,
+            comprobante: counter.formattedCode,
+          },
+        },
+        prevHash
+      );
 
       const parsedPago = PagoSueldoSchema.parse({
         trabajadorId: params.trabajador.id,
@@ -326,14 +328,7 @@ export async function payWorkerSalaryTransaction(params: {
         actorUid: params.actor.uid,
       });
 
-      writePreparedAuditInTransaction(tx, {
-        ...auditPayload,
-        documentoAfectado: `pagosSueldos/${pagoRef.id} (${counter.formattedCode})`,
-        valoresDespues: {
-          ...auditPayload.valoresDespues,
-          comprobante: counter.formattedCode,
-        },
-      });
+      writePreparedAuditInTransaction(tx, auditPayload);
 
       return {
         pagoSueldoId: pagoRef.id,

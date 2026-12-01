@@ -382,28 +382,6 @@ export async function executeNewSaleTransaction(
       ? input.existingClientId
       : newClientRef.id;
 
-  const auditPayload = await prepareAuditLogPayload(
-    {
-      uid: actor.uid,
-      rol: actor.role,
-      usuarioEmail: actor.email,
-      accion: 'CREAR',
-      modulo: 'SUMINISTROS',
-      documentoAfectado: `suppliesInfo/${manualCodeUpper || 'AUTO'} (Nueva Venta)`,
-      valoresAntes: null,
-      valoresDespues: {
-        clientId: targetClientId,
-        cliente: clienteDisplay,
-        dniRuc: cleanDni,
-        tipoServicio: input.tipoServicio,
-        faseSuministro: input.faseSuministro,
-        medidorNumero: cleanMeterNumber,
-        montoInstalacion: input.montoInstalacion,
-      },
-    },
-    prevAuditHash
-  );
-
   const cashMonth = getLimaMonthString();
   try {
     return await runTransaction(db, async (tx) => {
@@ -553,11 +531,31 @@ export async function executeNewSaleTransaction(
         actorUid: actor.uid,
       });
 
-      // 6. Audit Log
-      writePreparedAuditInTransaction(tx, {
-        ...auditPayload,
-        documentoAfectado: `suppliesInfo/${codigoSuministro} · ${vsCounter.formattedCode}`,
-      });
+      // 6. Audit Log (valid 2-segment path + matching SHA-256 payload)
+      const auditPayload = await prepareAuditLogPayload(
+        {
+          uid: actor.uid,
+          rol: actor.role,
+          usuarioEmail: actor.email,
+          accion: 'CREAR',
+          modulo: 'SUMINISTROS',
+          documentoAfectado: `suppliesInfo/${codigoSuministro}`,
+          valoresAntes: null,
+          valoresDespues: {
+            clientId: targetClientId,
+            cliente: resolvedClienteNombre,
+            dniRuc: resolvedDni,
+            codigoSuministro,
+            comprobante: vsCounter.formattedCode,
+            tipoServicio: input.tipoServicio,
+            faseSuministro: input.faseSuministro,
+            medidorNumero: cleanMeterNumber,
+            montoInstalacion: input.montoInstalacion,
+          },
+        },
+        prevAuditHash
+      );
+      writePreparedAuditInTransaction(tx, auditPayload);
 
       return {
         clientId: targetClientId,
@@ -570,7 +568,14 @@ export async function executeNewSaleTransaction(
       };
     });
   } catch (error) {
-    if (error instanceof Error && (error.message.includes('Ya existe') || error.message.includes('ya se encuentra'))) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('Ya existe') ||
+        error.message.includes('ya se encuentra') ||
+        error.message.includes('CERRADO') ||
+        error.message.includes('no existe') ||
+        error.message.includes('seleccionar'))
+    ) {
       throw error;
     }
     handleFirestoreError(error, OperationType.WRITE, 'suppliesInfo');
@@ -1399,7 +1404,7 @@ export async function commitClientsExcelImport(
       batch.set(titularRef, titularPayload);
     }
 
-    if (i === 0) {
+    if (i === 0 && chunk.length > 0) {
       const auditPayload = await prepareAuditLogPayload(
         {
           uid: actor.uid,
@@ -1407,9 +1412,12 @@ export async function commitClientsExcelImport(
           usuarioEmail: actor.email,
           accion: 'CREAR',
           modulo: 'CLIENTES',
-          documentoAfectado: `Importación masiva (${validRows.length} registros)`,
+          documentoAfectado: `suppliesInfo/${chunk[0].codigoSuministro}`,
           valoresAntes: null,
-          valoresDespues: { totalImportados: validRows.length },
+          valoresDespues: {
+            importacionMasiva: true,
+            totalImportados: validRows.length,
+          },
         },
         prevHash
       );

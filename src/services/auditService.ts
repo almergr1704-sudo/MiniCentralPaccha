@@ -48,6 +48,7 @@ export interface AuditChainVerificationSummary {
   totalRecords: number;
   validCount: number;
   brokenCount: number;
+  concurrentBranches?: number;
   resultsById: Record<string, AuditChainItemResult>;
 }
 
@@ -284,8 +285,106 @@ export function subscribeAuditLogs(
   );
 }
 
+function getTimestampMillis(ts: unknown): number | null {
+  if (!ts) return null;
+  if (typeof ts === 'object') {
+    const obj = ts as { toMillis?: () => number; seconds?: number; nanoseconds?: number };
+    if (typeof obj.toMillis === 'function') {
+      const ms = obj.toMillis();
+      return Number.isFinite(ms) ? ms : null;
+    }
+    if (typeof obj.seconds === 'number') {
+      return obj.seconds * 1000 + Math.floor((obj.nanoseconds ?? 0) / 1e6);
+    }
+  }
+  if (ts instanceof Date) {
+    const ms = ts.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof ts === 'string') {
+    const parsed = Date.parse(ts);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 /**
- * Verifies the cryptographic SHA-256 chain integrity of audit log records in chronological order.
+ * Sorts logs chronologically (oldest first) while ensuring any in-batch parent hash
+ * is always evaluated before child records created in the same second.
+ */
+function orderLogsChronologicallyWithParents(logs: AuditLogRecord[]): AuditLogRecord[] {
+  const baseSorted = [...logs].sort((a, b) => {
+    const dateCmp = String(a.fechaLima || '').localeCompare(String(b.fechaLima || ''));
+    if (dateCmp !== 0) return dateCmp;
+    const msA = getTimestampMillis(a.timestamp);
+    const msB = getTimestampMillis(b.timestamp);
+    if (msA !== null && msB !== null && msA !== msB) return msA - msB;
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  });
+
+  const n = baseSorted.length;
+  const firstIndexByHash = new Map<string, number>();
+  for (let i = 0; i < n; i++) {
+    const h = baseSorted[i].hash;
+    if (h && h !== GENESIS_HASH && !firstIndexByHash.has(h)) {
+      firstIndexByHash.set(h, i);
+    }
+  }
+
+  const inDegree = new Array<number>(n).fill(0);
+  const children: number[][] = Array.from({ length: n }, () => []);
+
+  for (let i = 0; i < n; i++) {
+    const prev = baseSorted[i].previousHash;
+    if (!prev || prev === GENESIS_HASH) continue;
+    const parentIdx = firstIndexByHash.get(prev);
+    if (parentIdx !== undefined && parentIdx !== i) {
+      inDegree[i] = 1;
+      children[parentIdx].push(i);
+    }
+  }
+
+  const ready: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (inDegree[i] === 0) ready.push(i);
+  }
+
+  const visited = new Array<boolean>(n).fill(false);
+  const ordered: AuditLogRecord[] = [];
+
+  while (ready.length > 0) {
+    // Always pick earliest chronological index among ready nodes
+    ready.sort((a, b) => a - b);
+    const current = ready.shift()!;
+    if (visited[current]) continue;
+    visited[current] = true;
+    ordered.push(baseSorted[current]);
+
+    for (const child of children[current]) {
+      if (!visited[child]) {
+        inDegree[child] -= 1;
+        if (inDegree[child] <= 0) {
+          ready.push(child);
+        }
+      }
+    }
+  }
+
+  // Fallback for any anomalous cycle in tampered records
+  for (let i = 0; i < n; i++) {
+    if (!visited[i]) {
+      ordered.push(baseSorted[i]);
+    }
+  }
+
+  return ordered;
+}
+
+/**
+ * Verifies the cryptographic SHA-256 chain integrity of audit log records.
+ * Supports concurrent writes (DAG bifurcations sharing a verified ancestor hash)
+ * and same-second topological ordering while strictly rejecting tampered payloads
+ * or unlinked/forged previousHash references.
  */
 export async function verifyAuditChain(
   logsDescOrAsc: AuditLogRecord[]
@@ -296,19 +395,19 @@ export async function verifyAuditChain(
       totalRecords: 0,
       validCount: 0,
       brokenCount: 0,
+      concurrentBranches: 0,
       resultsById: {},
     };
   }
 
-  // Sort chronologically (oldest first) by fechaLima
-  const chronological = [...logsDescOrAsc].sort((a, b) =>
-    String(a.fechaLima || '').localeCompare(String(b.fechaLima || ''))
-  );
+  const chronological = orderLogsChronologicallyWithParents(logsDescOrAsc);
 
   const resultsById: Record<string, AuditChainItemResult> = {};
+  const verifiedHashes = new Set<string>([GENESIS_HASH]);
   let validCount = 0;
   let brokenCount = 0;
-  let expectedPrevHash = GENESIS_HASH;
+  let concurrentBranches = 0;
+  let linearTipHash = GENESIS_HASH;
 
   for (let i = 0; i < chronological.length; i++) {
     const entry = chronological[i];
@@ -334,8 +433,13 @@ export async function verifyAuditChain(
     const isRestrictedSegmentOrigin =
       actualPrevHash === GENESIS_HASH &&
       !['ADMIN', 'FISCALIZADOR'].includes(entry.rol);
+
+    const isWindowRoot = i === 0;
+    const isLinearTip = actualPrevHash === linearTipHash;
+    const isVerifiedAncestorFork = verifiedHashes.has(actualPrevHash);
+
     const chainContinuous =
-      i === 0 ? true : actualPrevHash === expectedPrevHash || isRestrictedSegmentOrigin;
+      isWindowRoot || isLinearTip || isVerifiedAncestorFork || isRestrictedSegmentOrigin;
 
     let valid = hashMatches && chainContinuous;
     let reason: string | undefined;
@@ -345,11 +449,15 @@ export async function verifyAuditChain(
       reason = 'El hash SHA-256 del registro no coincide con el contenido almacenado (posible alteración).';
     } else if (!chainContinuous) {
       valid = false;
-      reason = 'El enlace previousHash no coincide con el hash del registro cronológico anterior.';
+      reason = 'El enlace previousHash no corresponde a ningún hash verificado de la cadena.';
     }
 
     if (valid) {
       validCount += 1;
+      verifiedHashes.add(actualHash);
+      if (!isWindowRoot && !isLinearTip && isVerifiedAncestorFork && !isRestrictedSegmentOrigin) {
+        concurrentBranches += 1;
+      }
     } else {
       brokenCount += 1;
     }
@@ -360,11 +468,11 @@ export async function verifyAuditChain(
       reason,
       expectedHash,
       actualHash,
-      expectedPreviousHash: i === 0 ? actualPrevHash : expectedPrevHash,
+      expectedPreviousHash: isWindowRoot ? actualPrevHash : linearTipHash,
       actualPreviousHash: actualPrevHash,
     };
 
-    expectedPrevHash = actualHash;
+    linearTipHash = actualHash;
   }
 
   return {
@@ -372,6 +480,7 @@ export async function verifyAuditChain(
     totalRecords: chronological.length,
     validCount,
     brokenCount,
+    concurrentBranches,
     resultsById,
   };
 }

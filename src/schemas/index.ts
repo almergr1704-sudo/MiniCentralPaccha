@@ -254,6 +254,7 @@ export const ConsumptionSchema = z
     exoneradoComite: z.boolean().optional(),
     diasExonerados: z.number().int().min(0).max(31).optional(),
     descuentoExoneracion: z.number().min(0).optional(),
+    ultimaReversaTxId: z.string().regex(ID_REGEX).optional(),
     createdByUid: z.string().regex(ID_REGEX),
   })
   .superRefine((data, ctx) => {
@@ -334,6 +335,7 @@ export const FineSchema = z.object({
   condonadoPorUid: z.string().regex(ID_REGEX).optional(),
   fechaPago: z.string().max(40).optional(),
   comprobantePago: z.string().max(64).optional(),
+  ultimaReversaTxId: z.string().regex(ID_REGEX).optional(),
   fecha: z.string().min(10).max(40),
   createdByUid: z.string().regex(ID_REGEX),
 });
@@ -367,6 +369,7 @@ export const PagoSueldoSchema = z.object({
   estado: TransactionStatusEnum.default('VIGENTE'),
   observaciones: z.string().max(300).optional(),
   motivoAnulacion: z.string().max(300).optional(),
+  ultimaReversaTxId: z.string().regex(ID_REGEX).optional(),
   createdByUid: z.string().regex(ID_REGEX),
 });
 
@@ -420,9 +423,20 @@ export const ResumenSchema = z.object({
   morosidadPendiente: z.number().min(0).optional(),
   ingresosPorCategoria: z.record(z.string(), z.number().min(0)).optional(),
   egresosPorCategoria: z.record(z.string(), z.number().min(0)).optional(),
+  ultimaLecturaId: z.string().regex(ID_REGEX).optional(),
   generadoPorUid: z.string().regex(ID_REGEX),
   fechaGeneracion: z.string().min(10).max(40),
 });
+
+export const KwhResumenSchema = z.object({
+  id: z.string().regex(YYYY_MM_REGEX).optional(),
+  periodo: z.string().regex(YYYY_MM_REGEX),
+  totalKwh: z.number().min(0),
+  ultimaLecturaId: z.string().regex(ID_REGEX),
+  generadoPorUid: z.string().regex(ID_REGEX),
+  fechaGeneracion: z.string().min(10).max(40),
+});
+export type KwhResumenInput = z.infer<typeof KwhResumenSchema>;
 
 export const ObservacionSchema = z.object({
   id: z.string().regex(ID_REGEX).optional(),
