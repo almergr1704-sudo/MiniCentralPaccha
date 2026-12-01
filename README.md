@@ -93,7 +93,7 @@ Para cumplir con políticas de continuidad operativa y respaldos periódicos fue
 
 ### Paso 1: Definir variables del proyecto
 ```bash
-export PROJECT_ID="gen-lang-client-0899932762"
+export PROJECT_ID="minihydro-paccha-315a4"
 export DATABASE_ID="ai-studio-6c68bc40-fcb8-4b97-8f2b-d82c4e1841d6"
 export BUCKET_NAME="gs://${PROJECT_ID}-paccha-backups"
 export LOCATION="us-central1"

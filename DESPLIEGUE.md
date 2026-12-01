@@ -6,9 +6,9 @@ Este documento detalla los comandos oficiales de **Firebase CLI** para publicar 
 
 Según `firebase-applet-config.json`:
 
-- **Project ID:** `gen-lang-client-0899932762`
+- **Project ID:** `minihydro-paccha-315a4`
 - **Firestore Database ID:** `ai-studio-6c68bc40-fcb8-4b97-8f2b-d82c4e1841d6`
-- **Storage Bucket:** `gen-lang-client-0899932762.firebasestorage.app`
+- **Storage Bucket:** `minihydro-paccha-315a4.firebasestorage.app`
 
 Archivos fuente en el repositorio:
 
@@ -23,7 +23,7 @@ Si aún no tienes `firebase-tools` instalado o no has iniciado sesión:
 ```bash
 npm install -g firebase-tools
 firebase login
-firebase use gen-lang-client-0899932762
+firebase use minihydro-paccha-315a4
 ```
 
 Si ejecutas el despliegue desde un entorno limpio sin `firebase.json`, asegúrate de contar con un `firebase.json` en la raíz apuntando explícitamente a la base de datos nombrada:
@@ -46,32 +46,32 @@ Si ejecutas el despliegue desde un entorno limpio sin `firebase.json`, asegúrat
 ### Publicar solo reglas de Firestore (`firestore.rules`)
 
 ```bash
-firebase deploy --only firestore:rules --project gen-lang-client-0899932762
+firebase deploy --only firestore:rules --project minihydro-paccha-315a4
 ```
 
 ### Publicar solo índices de Firestore (`firestore.indexes.json`)
 
 ```bash
-firebase deploy --only firestore:indexes --project gen-lang-client-0899932762
+firebase deploy --only firestore:indexes --project minihydro-paccha-315a4
 ```
 
 ### Publicar solo reglas de Cloud Storage (`storage.rules`)
 
 ```bash
-firebase deploy --only storage --project gen-lang-client-0899932762
+firebase deploy --only storage --project minihydro-paccha-315a4
 ```
 
 ## 4. Publicación Completa (Reglas + Índices + Storage)
 
 ```bash
-firebase deploy --only firestore,storage --project gen-lang-client-0899932762
+firebase deploy --only firestore,storage --project minihydro-paccha-315a4
 ```
 
 ## 5. Verificación Post-Despliegue
 
 1. En **Firebase Console → Firestore → Rules**, confirma la fecha de la última versión publicada sobre la base `ai-studio-6c68bc40-fcb8-4b97-8f2b-d82c4e1841d6`.
 2. En **Firebase Console → Firestore → Indexes**, verifica que los 9 índices compuestos definidos en `firestore.indexes.json` alcancen el estado **Enabled** (pueden tardar unos minutos si existen datos previos).
-3. En **Firebase Console → Storage → Rules**, verifica que `storage.rules` esté activo para `gen-lang-client-0899932762.firebasestorage.app`.
+3. En **Firebase Console → Storage → Rules**, verifica que `storage.rules` esté activo para `minihydro-paccha-315a4.firebasestorage.app`.
 4. Si necesitas asignar roles (`custom claims`) o ejecutar tareas administrativas locales, utiliza los scripts incluidos con tu cuenta de servicio:
    - `node scripts/set-claims.mjs --email=admin@paccha.local --role=ADMIN`
    - `node scripts/reset-db.mjs --confirm=REINICIAR`
@@ -81,5 +81,5 @@ firebase deploy --only firestore,storage --project gen-lang-client-0899932762
 Requiere Node.js y Java (JRE 11+) instalados localmente:
 
 ```bash
-firebase emulators:exec --only firestore --project gen-lang-client-0899932762 "npm run test:rules"
+firebase emulators:exec --only firestore --project minihydro-paccha-315a4 "npm run test:rules"
 ```
