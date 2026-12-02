@@ -3,7 +3,7 @@
   "appId": "1:905392114384:web:bf198d4313736eba39ecd5",
   "apiKey": "AIzaSyAuKpFnUt9vQJWf9sX1Nl2KdWEDQ9i-Oh4",
   "authDomain": "minihydro-paccha-315a4.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-6c68bc40-fcb8-4b97-8f2b-d82c4e1841d6",
+  "firestoreDatabaseId": "(default)",
   "storageBucket": "minihydro-paccha-315a4.firebasestorage.app",
   "messagingSenderId": "905392114384",
   "measurementId": "",
