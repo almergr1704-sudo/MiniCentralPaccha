@@ -287,6 +287,20 @@ export default function Clientes() {
     [allRows]
   );
 
+  useEffect(() => {
+    const asignarCode = searchParams.get('asignarMedidor');
+    if (!asignarCode || readOnly || loading) return;
+    const match = allRows.find(
+      (r) => r.supply?.codigoSuministro.toUpperCase() === asignarCode.trim().toUpperCase()
+    );
+    if (match) {
+      setMeterRow(match);
+      const next = new URLSearchParams(searchParams);
+      next.delete('asignarMedidor');
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, readOnly, loading, allRows, setSearchParams]);
+
   const filteredRows = useMemo(() => {
     const q = normalizeSearchText(searchTerm);
     return allRows.filter((row) => {
@@ -723,7 +737,7 @@ export default function Clientes() {
                               <p className="text-[11px] text-slate-500">{row.meter.marca}</p>
                             </div>
                           ) : (
-                            <span className="text-slate-500">Sin asignar</span>
+                            <span className="text-amber-400">Sin medidor asignado</span>
                           )}
                         </td>
 
@@ -799,7 +813,11 @@ export default function Clientes() {
                                       type="button"
                                       variant="ghost"
                                       size="sm"
-                                      title="Cambiar Medidor"
+                                      title={
+                                        row.meter || row.supply.medidorActualId
+                                          ? 'Cambiar Medidor'
+                                          : 'Asignar medidor'
+                                      }
                                       onClick={() => setMeterRow(row)}
                                     >
                                       <Gauge className="w-4 h-4 text-amber-400" />

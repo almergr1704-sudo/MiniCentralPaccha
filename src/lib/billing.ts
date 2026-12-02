@@ -7,13 +7,17 @@ export type CommitteeEntity = z.infer<typeof CommitteeSchema> & { id?: string };
 export interface KwhCalculationResult {
   kwh: number;
   usedRollover: boolean;
+  error?: string;
 }
+
+export const ROLLOVER_MISSING_MAX_ERROR =
+  'La lectura es menor a la anterior. Registre la lectura máxima del medidor o use Cambio de medidor.';
 
 export function calculateKwhConsumption(params: {
   lecturaAnterior: number;
   lecturaActual: number;
   reinicioMedidor?: boolean;
-  lecturaMaxima?: number;
+  lecturaMaxima?: number | null;
 }): KwhCalculationResult {
   const { lecturaAnterior, lecturaActual, reinicioMedidor, lecturaMaxima } = params;
 
@@ -24,11 +28,27 @@ export function calculateKwhConsumption(params: {
     };
   }
 
-  if (reinicioMedidor && lecturaMaxima && lecturaMaxima >= lecturaAnterior) {
+  if (lecturaMaxima == null) {
+    return {
+      kwh: 0,
+      usedRollover: false,
+      error: ROLLOVER_MISSING_MAX_ERROR,
+    };
+  }
+
+  if (reinicioMedidor && lecturaMaxima >= lecturaAnterior) {
     const kwh = lecturaMaxima - lecturaAnterior + lecturaActual;
     return {
       kwh: Number(Math.max(0, kwh).toFixed(2)),
       usedRollover: true,
+    };
+  }
+
+  if (reinicioMedidor && lecturaMaxima < lecturaAnterior) {
+    return {
+      kwh: 0,
+      usedRollover: false,
+      error: 'La lectura máxima debe ser mayor o igual a la lectura anterior para calcular el reinicio.',
     };
   }
 

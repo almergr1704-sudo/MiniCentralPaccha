@@ -24,8 +24,8 @@ export interface NewSaleReceiptPdfData {
   tipoServicio: 'SOCIO' | 'USUARIO';
   codigoSuministro: string;
   faseSuministro: 'MONOFASICO' | 'TRIFASICO';
-  medidorNumero: string;
-  medidorMarca: string;
+  medidorNumero?: string | null;
+  medidorMarca?: string | null;
   direccionCompleta: string;
   montoTotal: number;
   metodoPago: string;
@@ -76,7 +76,12 @@ export async function generateNewServiceSalePDF(data: NewSaleReceiptPdfData): Pr
       ['Condición del Servicio', data.tipoServicio],
       ['Código de Suministro', safeText(data.codigoSuministro)],
       ['Fase Eléctrica', data.faseSuministro],
-      ['Medidor Asignado', `${safeText(data.medidorNumero)} (${safeText(data.medidorMarca)})`],
+      [
+        'Medidor Asignado',
+        data.medidorNumero
+          ? `${safeText(data.medidorNumero)}${data.medidorMarca ? ` (${safeText(data.medidorMarca)})` : ''}`
+          : 'Sin medidor asignado',
+      ],
       ['Dirección del Servicio', safeText(data.direccionCompleta)],
       ['Método de Pago', safeText(data.metodoPago)],
     ],

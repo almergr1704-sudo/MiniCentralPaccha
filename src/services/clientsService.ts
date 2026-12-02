@@ -289,10 +289,10 @@ export interface NewServiceSalePayload {
   direccionSuministro: ClientInput['direccion'];
   tipoServicio: 'SOCIO' | 'USUARIO';
   faseSuministro: 'MONOFASICO' | 'TRIFASICO';
-  medidorNumero: string;
-  medidorMarca: string;
-  medidorLecturaInicial: number;
-  medidorLecturaMaxima: number;
+  medidorNumero?: string;
+  medidorMarca?: string;
+  medidorLecturaInicial?: number;
+  medidorLecturaMaxima?: number | null;
   montoInstalacion: number;
   metodoPago: 'EFECTIVO' | 'TRANSFERENCIA' | 'TARJETA';
   observaciones?: string;
@@ -301,7 +301,7 @@ export interface NewServiceSalePayload {
 export interface NewServiceSaleResult {
   clientId: string;
   codigoSuministro: string;
-  medidorId: string;
+  medidorId: string | null;
   comprobante: string;
   transactionId: string;
   fechaLima: string;
@@ -315,7 +315,24 @@ export async function executeNewSaleTransaction(
   const nowLima = getLimaIsoTimestamp();
   const todayLima = getLimaDateString();
   const cleanDni = input.dniRuc.trim();
-  const cleanMeterNumber = input.medidorNumero.trim().toUpperCase();
+  const cleanMeterNumber = (input.medidorNumero || '').trim().toUpperCase();
+  const hasMeter = cleanMeterNumber.length > 0;
+  const cleanMeterMarca = (input.medidorMarca || '').trim();
+
+  if (hasMeter) {
+    if (cleanMeterNumber.length < 3 || cleanMeterNumber.length > 40) {
+      throw new Error('El número de medidor debe tener entre 3 y 40 caracteres.');
+    }
+    if (cleanMeterMarca.length < 2) {
+      throw new Error('La marca del medidor es obligatoria (mínimo 2 caracteres).');
+    }
+    if (
+      input.medidorLecturaMaxima != null &&
+      (Number.isNaN(input.medidorLecturaMaxima) || input.medidorLecturaMaxima <= 0)
+    ) {
+      throw new Error('La lectura máxima del medidor debe ser mayor a 0.');
+    }
+  }
 
   // Pre-transaction uniqueness checks for DNI/RUC, manual supply code, and meter number
   if (input.clientMode === 'NEW') {
@@ -329,17 +346,19 @@ export async function executeNewSaleTransaction(
     }
   }
 
-  const meterSnap = await getDocs(
-    query(collection(db, 'medidores'), where('numero', '==', cleanMeterNumber), limit(1))
-  );
-  if (!meterSnap.empty) {
-    const existingM = meterSnap.docs[0].data();
-    if (existingM.estado === 'ACTIVO' || existingM.codigoSuministroActual) {
-      throw new Error(
-        `El medidor N° ${cleanMeterNumber} ya se encuentra registrado y asignado al suministro ${existingM.codigoSuministroActual || ''}.`
-      );
+  if (hasMeter) {
+    const meterSnap = await getDocs(
+      query(collection(db, 'medidores'), where('numero', '==', cleanMeterNumber), limit(1))
+    );
+    if (!meterSnap.empty) {
+      const existingM = meterSnap.docs[0].data();
+      if (existingM.estado === 'ACTIVO' || existingM.codigoSuministroActual) {
+        throw new Error(
+          `El medidor N° ${cleanMeterNumber} ya se encuentra registrado y asignado al suministro ${existingM.codigoSuministroActual || ''}.`
+        );
+      }
+      throw new Error(`El medidor N° ${cleanMeterNumber} ya existe en el inventario de medidores.`);
     }
-    throw new Error(`El medidor N° ${cleanMeterNumber} ya existe en el inventario de medidores.`);
   }
 
   let manualCodeUpper = '';
@@ -375,7 +394,7 @@ export async function executeNewSaleTransaction(
 
   // Prepare deterministic doc refs outside tx where random IDs are needed
   const newClientRef = doc(collection(db, 'clients'));
-  const newMeterRef = doc(collection(db, 'medidores'));
+  const newMeterRef = hasMeter ? doc(collection(db, 'medidores')) : null;
   const newTxRef = doc(collection(db, 'transactions'));
   const targetClientId =
     input.clientMode === 'EXISTING' && input.existingClientId
@@ -451,20 +470,22 @@ export async function executeNewSaleTransaction(
         tx.set(newClientRef, parsedClient);
       }
 
-      // 2. Medidor
-      const parsedMeter = MedidorSchema.parse({
-        numero: cleanMeterNumber,
-        marca: input.medidorMarca.trim(),
-        fase: input.faseSuministro,
-        fechaInstalacion: todayLima,
-        estado: 'ACTIVO',
-        lecturaInicial: Number(input.medidorLecturaInicial),
-        lecturaMaxima: Number(input.medidorLecturaMaxima),
-        codigoSuministroActual: codigoSuministro,
-        historialCambios: [],
-        createdByUid: actor.uid,
-      });
-      tx.set(newMeterRef, parsedMeter);
+      // 2. Medidor (solo si se ingresó número de medidor)
+      if (hasMeter && newMeterRef) {
+        const parsedMeter = MedidorSchema.parse({
+          numero: cleanMeterNumber,
+          marca: cleanMeterMarca,
+          fase: input.faseSuministro,
+          fechaInstalacion: todayLima,
+          estado: 'ACTIVO',
+          lecturaInicial: Number(input.medidorLecturaInicial ?? 0),
+          lecturaMaxima: input.medidorLecturaMaxima ?? null,
+          codigoSuministroActual: codigoSuministro,
+          historialCambios: [],
+          createdByUid: actor.uid,
+        });
+        tx.set(newMeterRef, parsedMeter);
+      }
 
       // 3. SupplyInfo
       const supplyAddress = input.useClientAddressForSupply
@@ -478,7 +499,7 @@ export async function executeNewSaleTransaction(
         isSocio: input.tipoServicio === 'SOCIO',
         ...(input.tipoServicio === 'SOCIO' ? { fechaSocio: todayLima } : {}),
         direccionPropia: supplyAddress,
-        medidorActualId: newMeterRef.id,
+        medidorActualId: hasMeter && newMeterRef ? newMeterRef.id : null,
         estado: 'ACTIVO',
         fechaCreacion: nowLima,
         actualizadoEn: nowLima,
@@ -549,7 +570,7 @@ export async function executeNewSaleTransaction(
             comprobante: vsCounter.formattedCode,
             tipoServicio: input.tipoServicio,
             faseSuministro: input.faseSuministro,
-            medidorNumero: cleanMeterNumber,
+            medidorNumero: hasMeter ? cleanMeterNumber : null,
             montoInstalacion: input.montoInstalacion,
           },
         },
@@ -560,7 +581,7 @@ export async function executeNewSaleTransaction(
       return {
         clientId: targetClientId,
         codigoSuministro,
-        medidorId: newMeterRef.id,
+        medidorId: hasMeter && newMeterRef ? newMeterRef.id : null,
         comprobante: vsCounter.formattedCode,
         transactionId: newTxRef.id,
         fechaLima: nowLima,
@@ -1048,16 +1069,25 @@ export async function transferSupplyTransaction(
 export async function replaceMeterTransaction(params: {
   codigoSuministro: string;
   oldMedidorId?: string | null;
-  lecturaCierreAnterior: number;
-  motivoCambio: string;
+  lecturaCierreAnterior?: number;
+  motivoCambio?: string;
   nuevoNumero: string;
   nuevaMarca: string;
   nuevaFase: 'MONOFASICO' | 'TRIFASICO';
   lecturaInicialNuevo: number;
-  lecturaMaximaNuevo: number;
+  lecturaMaximaNuevo?: number | null;
   actor: ActorInfo;
 }): Promise<{ newMedidorId: string }> {
   const cleanNum = params.nuevoNumero.trim().toUpperCase();
+  if (cleanNum.length < 3 || cleanNum.length > 40) {
+    throw new Error('El número de medidor debe tener entre 3 y 40 caracteres.');
+  }
+  if (
+    params.lecturaMaximaNuevo != null &&
+    (Number.isNaN(params.lecturaMaximaNuevo) || params.lecturaMaximaNuevo <= 0)
+  ) {
+    throw new Error('La lectura máxima del nuevo medidor debe ser mayor a 0.');
+  }
   const existingMeterSnap = await getDocs(
     query(collection(db, 'medidores'), where('numero', '==', cleanNum), limit(1))
   );
@@ -1065,6 +1095,10 @@ export async function replaceMeterTransaction(params: {
     throw new Error(`El número de medidor ${cleanNum} ya se encuentra registrado en el sistema.`);
   }
 
+  const hasOldMeter = Boolean(params.oldMedidorId);
+  const cleanMotivo =
+    (params.motivoCambio || '').trim() ||
+    (hasOldMeter ? 'Cambio de medidor' : 'Asignación inicial de medidor');
   const nowLima = getLimaIsoTimestamp();
   const todayLima = getLimaDateString();
   const newMeterRef = doc(collection(db, 'medidores'));
@@ -1080,14 +1114,14 @@ export async function replaceMeterTransaction(params: {
       documentoAfectado: `suppliesInfo/${params.codigoSuministro}`,
       valoresAntes: {
         oldMedidorId: params.oldMedidorId || null,
-        lecturaCierreAnterior: params.lecturaCierreAnterior,
+        ...(hasOldMeter ? { lecturaCierreAnterior: params.lecturaCierreAnterior ?? 0 } : {}),
       },
       valoresDespues: {
         newMedidorId: newMeterRef.id,
         nuevoNumero: cleanNum,
         lecturaInicialNuevo: params.lecturaInicialNuevo,
-        lecturaMaximaNuevo: params.lecturaMaximaNuevo,
-        motivoCambio: params.motivoCambio,
+        lecturaMaximaNuevo: params.lecturaMaximaNuevo ?? null,
+        motivoCambio: cleanMotivo,
       },
     },
     prevHash
@@ -1111,8 +1145,8 @@ export async function replaceMeterTransaction(params: {
             {
               fecha: nowLima,
               codigoSuministro: params.codigoSuministro,
-              motivo: params.motivoCambio.trim(),
-              lecturaCierre: Number(params.lecturaCierreAnterior),
+              motivo: cleanMotivo,
+              lecturaCierre: Number(params.lecturaCierreAnterior ?? 0),
               registradoPorUid: params.actor.uid,
             },
           ].slice(-50);
@@ -1132,7 +1166,7 @@ export async function replaceMeterTransaction(params: {
         fechaInstalacion: todayLima,
         estado: 'ACTIVO',
         lecturaInicial: Number(params.lecturaInicialNuevo),
-        lecturaMaxima: Number(params.lecturaMaximaNuevo),
+        lecturaMaxima: params.lecturaMaximaNuevo ?? null,
         codigoSuministroActual: params.codigoSuministro,
         historialCambios: [],
         createdByUid: params.actor.uid,
@@ -1170,10 +1204,10 @@ export interface ParsedImportClientRow {
   estado: 'ACTIVO' | 'INACTIVO' | 'CORTADO';
   codigoSuministro: string;
   faseSuministro: 'MONOFASICO' | 'TRIFASICO';
-  medidorNumero: string;
-  medidorMarca: string;
+  medidorNumero?: string | null;
+  medidorMarca?: string | null;
   lecturaInicial: number;
-  lecturaMaxima: number;
+  lecturaMaxima: number | null;
   tipoVia: string;
   nombreVia: string;
   numeroDireccion: string;
@@ -1190,6 +1224,14 @@ export interface ClientImportRowValidation {
   parsed?: ParsedImportClientRow;
 }
 
+function normalizeImportHeader(header: string): string {
+  return header
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
 export function validateClientImportRows(params: {
   rawRows: Record<string, unknown>[];
   existingDnis: Set<string>;
@@ -1202,13 +1244,17 @@ export function validateClientImportRows(params: {
 
   return params.rawRows.map((raw, idx) => {
     const rowNumber = idx + 2; // Excel row index (header = 1)
+    const normalizedEntries = Object.entries(raw).map(([k, v]) => [
+      normalizeImportHeader(k),
+      v,
+    ] as const);
+
     const getCol = (...names: string[]): string => {
       for (const n of names) {
-        const matchKey = Object.keys(raw).find(
-          (k) => k.trim().toLowerCase() === n.toLowerCase()
-        );
-        if (matchKey !== undefined && raw[matchKey] !== undefined && raw[matchKey] !== null) {
-          return String(raw[matchKey]).trim();
+        const target = normalizeImportHeader(n);
+        const found = normalizedEntries.find(([k]) => k === target);
+        if (found && found[1] !== undefined && found[1] !== null) {
+          return String(found[1]).trim();
         }
       }
       return '';
@@ -1231,10 +1277,28 @@ export function validateClientImportRows(params: {
     const codigoSuministro = getCol('codigoSuministro', 'suministro', 'codigo').toUpperCase();
     const faseSuministro =
       getCol('faseSuministro', 'fase').toUpperCase() === 'TRIFASICO' ? 'TRIFASICO' : 'MONOFASICO';
-    const medidorNumero = getCol('medidorNumero', 'medidor', 'numeroMedidor').toUpperCase();
-    const medidorMarca = getCol('medidorMarca', 'marcaMedidor') || 'GENÉRICO';
-    const lecturaInicial = Number(getCol('lecturaInicial', 'lectura_inicial') || 0);
-    const lecturaMaxima = Number(getCol('lecturaMaxima', 'lectura_maxima') || 99999);
+    const medidorNumeroRaw = getCol(
+      'medidorNumero',
+      'medidor',
+      'numeroMedidor',
+      'Número de Medidor',
+      'N° Medidor',
+      'Nro Medidor'
+    ).toUpperCase();
+    const hasMeter = medidorNumeroRaw.length > 0;
+    const medidorNumero = hasMeter ? medidorNumeroRaw : null;
+    const medidorMarca = hasMeter
+      ? getCol('medidorMarca', 'marcaMedidor', 'Marca Medidor', 'marca') || 'GENÉRICO'
+      : null;
+    const lecturaInicialRaw = getCol('lecturaInicial', 'lectura_inicial', 'Lectura Inicial');
+    const lecturaInicial = hasMeter
+      ? lecturaInicialRaw === ''
+        ? 0
+        : Number(lecturaInicialRaw)
+      : 0;
+    const lecturaMaximaRaw = getCol('lecturaMaxima', 'lectura_maxima', 'Lectura Máxima');
+    const lecturaMaxima =
+      hasMeter && lecturaMaximaRaw !== '' ? Number(lecturaMaximaRaw) : null;
     const tipoVia = getCol('tipoVia', 'tipo_via') || 'Jr.';
     const nombreVia = getCol('nombreVia', 'nombre_via', 'direccion') || 'Principal';
     const numeroDireccion = getCol('numeroDireccion', 'numero') || 'S/N';
@@ -1256,11 +1320,19 @@ export function validateClientImportRows(params: {
     if (params.existingSupplies.has(codigoSuministro) || seenSupplies.has(codigoSuministro)) {
       return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: `Código de suministro duplicado (${codigoSuministro}).` };
     }
-    if (!medidorNumero || medidorNumero.length < 3) {
-      return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: `Número de medidor inválido (${medidorNumero || 'vacío'}).` };
-    }
-    if (params.existingMeters.has(medidorNumero) || seenMeters.has(medidorNumero)) {
-      return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: `Número de medidor duplicado (${medidorNumero}).` };
+    if (hasMeter && medidorNumero) {
+      if (medidorNumero.length < 3 || medidorNumero.length > 40) {
+        return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: `Número de medidor inválido (${medidorNumero}). Debe tener entre 3 y 40 caracteres.` };
+      }
+      if (params.existingMeters.has(medidorNumero) || seenMeters.has(medidorNumero)) {
+        return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: `Número de medidor duplicado (${medidorNumero}).` };
+      }
+      if (Number.isNaN(lecturaInicial) || lecturaInicial < 0) {
+        return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: 'Lectura inicial (>= 0) inválida.' };
+      }
+      if (lecturaMaxima !== null && (Number.isNaN(lecturaMaxima) || lecturaMaxima <= 0)) {
+        return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: 'Lectura máxima (> 0) inválida.' };
+      }
     }
     if (tipoPersona === 'PERSONA' && (nombres.length < 2 || apellidos.length < 2)) {
       return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: 'Nombres y apellidos obligatorios para Persona Natural.' };
@@ -1268,13 +1340,12 @@ export function validateClientImportRows(params: {
     if (tipoPersona === 'EMPRESA' && razonSocial.length < 2) {
       return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: 'Razón social obligatoria para Persona Jurídica.' };
     }
-    if (Number.isNaN(lecturaInicial) || lecturaInicial < 0 || Number.isNaN(lecturaMaxima) || lecturaMaxima <= 0) {
-      return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: 'Lectura inicial (>=0) y máxima (>0) inválidas.' };
-    }
 
     seenDnis.add(dniRuc);
     seenSupplies.add(codigoSuministro);
-    seenMeters.add(medidorNumero);
+    if (hasMeter && medidorNumero) {
+      seenMeters.add(medidorNumero);
+    }
 
     return {
       rowNumber,
@@ -1321,7 +1392,7 @@ export async function commitClientsExcelImport(
   const failedRows: { row: number; identifier: string; supply: string; message: string }[] = [];
   let successCount = 0;
 
-  // Each imported client creates 4 docs (client, medidor, supply, titular) => 90 rows per batch = 360 writes (< 500 Firestore batch cap)
+  // Up to 4 docs per row (client, optional medidor, supply, titular) => 90 rows <= 360 writes (< 500 Firestore batch cap)
   const CHUNK_SIZE = 90;
 
   for (let i = 0; i < validRows.length; i += CHUNK_SIZE) {
@@ -1329,8 +1400,9 @@ export async function commitClientsExcelImport(
     const batch = writeBatch(db);
 
     for (const row of chunk) {
+      const hasMeter = Boolean(row.medidorNumero && row.medidorNumero.trim().length >= 3);
       const clientRef = doc(collection(db, 'clients'));
-      const meterRef = doc(collection(db, 'medidores'));
+      const meterRef = hasMeter ? doc(collection(db, 'medidores')) : null;
       const supplyRef = doc(db, 'suppliesInfo', row.codigoSuministro);
       const titularRef = doc(collection(db, 'suppliesInfo', row.codigoSuministro, 'titulares'));
 
@@ -1358,18 +1430,21 @@ export async function commitClientsExcelImport(
         createdByUid: actor.uid,
       });
 
-      const meterPayload = MedidorSchema.parse({
-        numero: row.medidorNumero,
-        marca: row.medidorMarca,
-        fase: row.faseSuministro,
-        fechaInstalacion: todayLima,
-        estado: row.estado === 'INACTIVO' ? 'INACTIVO' : 'ACTIVO',
-        lecturaInicial: row.lecturaInicial,
-        lecturaMaxima: row.lecturaMaxima,
-        codigoSuministroActual: row.codigoSuministro,
-        historialCambios: [],
-        createdByUid: actor.uid,
-      });
+      if (hasMeter && meterRef && row.medidorNumero) {
+        const meterPayload = MedidorSchema.parse({
+          numero: row.medidorNumero,
+          marca: row.medidorMarca || 'GENÉRICO',
+          fase: row.faseSuministro,
+          fechaInstalacion: todayLima,
+          estado: row.estado === 'INACTIVO' ? 'INACTIVO' : 'ACTIVO',
+          lecturaInicial: row.lecturaInicial,
+          lecturaMaxima: row.lecturaMaxima ?? null,
+          codigoSuministroActual: row.codigoSuministro,
+          historialCambios: [],
+          createdByUid: actor.uid,
+        });
+        batch.set(meterRef, meterPayload);
+      }
 
       const supplyPayload = SupplyInfoSchema.parse({
         codigoSuministro: row.codigoSuministro,
@@ -1378,7 +1453,7 @@ export async function commitClientsExcelImport(
         isSocio: row.tipo === 'SOCIO',
         ...(row.tipo === 'SOCIO' ? { fechaSocio: todayLima } : {}),
         direccionPropia: direccion,
-        medidorActualId: meterRef.id,
+        medidorActualId: hasMeter && meterRef ? meterRef.id : null,
         estado: row.estado,
         fechaCreacion: nowLima,
         actualizadoEn: nowLima,
@@ -1399,7 +1474,6 @@ export async function commitClientsExcelImport(
       });
 
       batch.set(clientRef, clientPayload);
-      batch.set(meterRef, meterPayload);
       batch.set(supplyRef, supplyPayload);
       batch.set(titularRef, titularPayload);
     }

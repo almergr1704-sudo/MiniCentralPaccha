@@ -405,4 +405,107 @@ describe('Firestore Security Rules — MiniHydro PACCHA', () => {
       })
     );
   });
+
+  it('6. Permite suppliesInfo sin medidor y medidores sin lecturaMaxima, pero exige lecturaMaximaUtilizada en rollover', async () => {
+    const adminDb = testEnv.authenticatedContext('uid_admin', { role: 'ADMIN' }).firestore();
+    const operatorDb = testEnv.authenticatedContext('uid_operator', { role: 'OPERATOR' }).firestore();
+
+    // Suministro válido con medidorActualId: null
+    await assertSucceeds(
+      adminDb.collection('suppliesInfo').doc('SUM-0001').set({
+        codigoSuministro: 'SUM-0001',
+        titularActualId: 'client_1',
+        faseSuministro: 'MONOFASICO',
+        isSocio: true,
+        direccionPropia: {
+          tipoVia: 'Jr.',
+          nombreVia: 'Los Andes',
+          numeroDireccion: 'S/N',
+          sector: 'Paccha Centro',
+        },
+        medidorActualId: null,
+        estado: 'ACTIVO',
+        fechaCreacion: '2026-04-01T10:00:00-05:00',
+        actualizadoEn: '2026-04-01T10:00:00-05:00',
+        createdByUid: 'uid_admin',
+      })
+    );
+
+    // Medidor válido sin lecturaMaxima y con lecturaMaxima: null
+    await assertSucceeds(
+      adminDb.collection('medidores').doc('med_no_max').set({
+        numero: 'MED-1001',
+        marca: 'HEXING',
+        fase: 'MONOFASICO',
+        fechaInstalacion: '2026-04-01',
+        estado: 'ACTIVO',
+        lecturaInicial: 0,
+        createdByUid: 'uid_admin',
+      })
+    );
+    await assertSucceeds(
+      adminDb.collection('medidores').doc('med_null_max').set({
+        numero: 'MED-1002',
+        marca: 'HEXING',
+        fase: 'MONOFASICO',
+        fechaInstalacion: '2026-04-01',
+        estado: 'ACTIVO',
+        lecturaInicial: 0,
+        lecturaMaxima: null,
+        createdByUid: 'uid_admin',
+      })
+    );
+
+    // Medidor con lecturaMaxima <= 0 rechazado
+    await assertFails(
+      adminDb.collection('medidores').doc('med_bad_max').set({
+        numero: 'MED-1003',
+        marca: 'HEXING',
+        fase: 'MONOFASICO',
+        fechaInstalacion: '2026-04-01',
+        estado: 'ACTIVO',
+        lecturaInicial: 0,
+        lecturaMaxima: 0,
+        createdByUid: 'uid_admin',
+      })
+    );
+
+    // Rollover con lecturaMaximaUtilizada: null debe fallar en rules
+    await assertFails(
+      operatorDb.collection('consumptions').doc('cons_rollover_null').set(
+        makeBaseConsumption({
+          mes: '2026-04',
+          lecturaAnterior: 500,
+          lecturaActual: 25,
+          reinicioMedidor: true,
+          lecturaMaximaUtilizada: null,
+          kwh: 0,
+          montoCalculado: 10,
+          saldo: 10,
+          estadoPago: 'PENDIENTE',
+          reciboNo: 'REC-2026-04-0010',
+          createdByUid: 'uid_operator',
+        })
+      )
+    );
+
+    // Rollover con lecturaMaximaUtilizada válida (>= lecturaAnterior) pasa
+    await assertSucceeds(
+      operatorDb.collection('consumptions').doc('cons_rollover_ok').set(
+        makeBaseConsumption({
+          mes: '2026-04',
+          lecturaAnterior: 99950,
+          lecturaActual: 25,
+          reinicioMedidor: true,
+          lecturaMaximaUtilizada: 99999,
+          kwh: 74,
+          montoCalculado: 37,
+          saldo: 37,
+          estadoPago: 'PENDIENTE',
+          reciboNo: 'REC-2026-04-0011',
+          createdByUid: 'uid_operator',
+        })
+      )
+    );
+  });
 });

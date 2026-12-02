@@ -633,8 +633,10 @@ export function MeterReplaceModal({
   const [nuevaMarca, setNuevaMarca] = useState('HEXING');
   const [nuevaFase, setNuevaFase] = useState<'MONOFASICO' | 'TRIFASICO'>('MONOFASICO');
   const [lecturaInicialNuevo, setLecturaInicialNuevo] = useState('0');
-  const [lecturaMaximaNuevo, setLecturaMaximaNuevo] = useState('99999');
+  const [lecturaMaximaNuevo, setLecturaMaximaNuevo] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  const isInitialAssignment = !currentMeter && !supply?.medidorActualId;
 
   useEffect(() => {
     if (supply) {
@@ -642,8 +644,15 @@ export function MeterReplaceModal({
     }
     if (currentMeter) {
       setLecturaCierre(String(currentMeter.lecturaInicial));
+      setMotivo('Cambio de medidor por mantenimiento / avería');
+    } else {
+      setLecturaCierre('0');
+      setMotivo('Asignación inicial de medidor');
     }
-  }, [supply, currentMeter]);
+    setNuevoNumero('');
+    setLecturaInicialNuevo('0');
+    setLecturaMaximaNuevo('');
+  }, [supply, currentMeter, isOpen]);
 
   if (!isOpen || !supply) return null;
 
@@ -651,9 +660,18 @@ export function MeterReplaceModal({
     e.preventDefault();
     if (!user || !userRole) return;
 
+    const rawMax = lecturaMaximaNuevo.trim();
+    const parsedMax = rawMax === '' ? null : Number(rawMax);
+    if (parsedMax !== null && (Number.isNaN(parsedMax) || parsedMax <= 0)) {
+      toast.error('La lectura máxima debe ser mayor a 0 o dejarse vacía.');
+      return;
+    }
+
     const ok = await confirm({
-      title: 'Confirmar Cambio de Medidor',
-      message: `El medidor anterior quedará RETIRADO con lectura de cierre ${lecturaCierre} kWh y se instalará el medidor ${nuevoNumero.toUpperCase()} con lectura inicial ${lecturaInicialNuevo} kWh.`,
+      title: isInitialAssignment ? 'Confirmar Asignación de Medidor' : 'Confirmar Cambio de Medidor',
+      message: isInitialAssignment
+        ? `Se asignará el medidor ${nuevoNumero.toUpperCase()} al suministro ${supply.codigoSuministro} con lectura inicial ${lecturaInicialNuevo} kWh.`
+        : `El medidor anterior quedará RETIRADO con lectura de cierre ${lecturaCierre} kWh y se instalará el medidor ${nuevoNumero.toUpperCase()} con lectura inicial ${lecturaInicialNuevo} kWh.`,
     });
     if (!ok) return;
 
@@ -662,20 +680,25 @@ export function MeterReplaceModal({
       await replaceMeterTransaction({
         codigoSuministro: supply.codigoSuministro,
         oldMedidorId: currentMeter?.id ?? supply.medidorActualId,
-        lecturaCierreAnterior: Number(lecturaCierre),
+        lecturaCierreAnterior: isInitialAssignment ? undefined : Number(lecturaCierre),
         motivoCambio: motivo,
         nuevoNumero,
         nuevaMarca,
         nuevaFase,
         lecturaInicialNuevo: Number(lecturaInicialNuevo),
-        lecturaMaximaNuevo: Number(lecturaMaximaNuevo),
+        lecturaMaximaNuevo: parsedMax,
         actor: { uid: user.uid, role: userRole, email: user.email || undefined },
       });
-      toast.success(`Medidor ${nuevoNumero.toUpperCase()} instalado en ${supply.codigoSuministro}.`);
+      toast.success(
+        isInitialAssignment
+          ? `Medidor ${nuevoNumero.toUpperCase()} asignado a ${supply.codigoSuministro}.`
+          : `Medidor ${nuevoNumero.toUpperCase()} instalado en ${supply.codigoSuministro}.`
+      );
       setNuevoNumero('');
+      setLecturaMaximaNuevo('');
       onClose();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Error al cambiar medidor.');
+      toast.error(err instanceof Error ? err.message : 'Error al guardar medidor.');
     } finally {
       setSubmitting(false);
     }
@@ -689,10 +712,11 @@ export function MeterReplaceModal({
             <Gauge className="w-5 h-5 text-[#F59E0B]" />
             <div>
               <h3 className="text-base font-bold text-slate-100">
-                Cambio de Medidor — {supply.codigoSuministro}
+                {isInitialAssignment ? 'Asignar Medidor' : 'Cambio de Medidor'} — {supply.codigoSuministro}
               </h3>
               <p className="text-xs text-slate-400">
-                Medidor actual: {currentMeter ? `${currentMeter.numero} (${currentMeter.marca})` : 'Sin asignar'}
+                Medidor actual:{' '}
+                {currentMeter ? `${currentMeter.numero} (${currentMeter.marca})` : 'Sin medidor asignado'}
               </p>
             </div>
           </div>
@@ -702,21 +726,9 @@ export function MeterReplaceModal({
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="p-6 space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {isInitialAssignment ? (
             <div>
-              <label className="block text-xs text-slate-400 mb-1">Lectura Final Medidor Anterior *</label>
-              <input
-                type="number"
-                step="0.01"
-                min="0"
-                required
-                value={lecturaCierre}
-                onChange={(e) => setLecturaCierre(e.target.value)}
-                className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">Motivo del Cambio *</label>
+              <label className="block text-xs text-slate-400 mb-1">Motivo de Asignación *</label>
               <input
                 type="text"
                 required
@@ -726,7 +738,33 @@ export function MeterReplaceModal({
                 className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100"
               />
             </div>
-          </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Lectura Final Medidor Anterior *</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  required
+                  value={lecturaCierre}
+                  onChange={(e) => setLecturaCierre(e.target.value)}
+                  className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Motivo del Cambio *</label>
+                <input
+                  type="text"
+                  required
+                  minLength={3}
+                  value={motivo}
+                  onChange={(e) => setMotivo(e.target.value)}
+                  className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100"
+                />
+              </div>
+            </div>
+          )}
 
           <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-3">
             <p className="text-xs font-semibold text-slate-300">Datos del Nuevo Medidor</p>
@@ -765,7 +803,7 @@ export function MeterReplaceModal({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs text-slate-400 mb-1">Lectura Inicial *</label>
                 <input
@@ -779,16 +817,19 @@ export function MeterReplaceModal({
                 />
               </div>
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Lectura Máxima (Reinicio) *</label>
+                <label className="block text-xs text-slate-400 mb-1">Lectura Máxima (Reinicio)</label>
                 <input
                   type="number"
                   step="1"
                   min="1"
-                  required
                   value={lecturaMaximaNuevo}
                   onChange={(e) => setLecturaMaximaNuevo(e.target.value)}
+                  placeholder="Vacío = sin límite"
                   className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
                 />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Opcional. Solo si el medidor reinicia a cero
+                </p>
               </div>
             </div>
           </div>
@@ -798,7 +839,11 @@ export function MeterReplaceModal({
               Cancelar
             </Button>
             <Button type="submit" disabled={submitting}>
-              {submitting ? 'Registrando cambio...' : 'Guardar Cambio de Medidor'}
+              {submitting
+                ? 'Guardando...'
+                : isInitialAssignment
+                  ? 'Asignar Medidor'
+                  : 'Guardar Cambio de Medidor'}
             </Button>
           </div>
         </form>
@@ -919,7 +964,11 @@ export function SupplyHistoryModal({
                 </div>
                 <div>
                   <span className="text-slate-500">Lectura Máxima</span>
-                  <p className="font-mono text-slate-200">{currentMeter.lecturaMaxima}</p>
+                  <p className="font-mono text-slate-200">
+                    {currentMeter.lecturaMaxima != null
+                      ? currentMeter.lecturaMaxima
+                      : 'No registrada (sin reinicio)'}
+                  </p>
                 </div>
               </div>
             </div>
@@ -1036,15 +1085,37 @@ export function ClientsExcelImportModal({
           estado: 'ACTIVO',
           codigoSuministro: 'SUM-0101',
           faseSuministro: 'MONOFASICO',
-          medidorNumero: 'MED-10101',
+          'Número de Medidor': 'MED-10101',
           medidorMarca: 'HEXING',
           lecturaInicial: 0,
-          lecturaMaxima: 99999,
+          'Lectura Máxima': '',
           tipoVia: 'Jr.',
           nombreVia: 'Progreso',
           numeroDireccion: '120',
           sector: 'Paccha Centro',
           referenciaDireccion: '',
+        },
+        {
+          tipoPersona: 'PERSONA',
+          nombres: 'María',
+          apellidos: 'Huamán Torres',
+          razonSocial: '',
+          dniRuc: '87654321',
+          telefono: '987654322',
+          correo: '',
+          tipo: 'USUARIO',
+          estado: 'ACTIVO',
+          codigoSuministro: 'SUM-0102',
+          faseSuministro: 'MONOFASICO',
+          'Número de Medidor': '',
+          medidorMarca: '',
+          lecturaInicial: '',
+          'Lectura Máxima': '',
+          tipoVia: 'Jr.',
+          nombreVia: 'Los Andes',
+          numeroDireccion: 'S/N',
+          sector: 'Paccha Centro',
+          referenciaDireccion: 'Ejemplo sin medidor ni lectura máxima (ambos opcionales)',
         },
       ],
       'Plantilla_Clientes',
@@ -1150,6 +1221,15 @@ export function ClientsExcelImportModal({
                 <Download className="w-3.5 h-3.5" />
                 <span>Descargar Plantilla</span>
               </Button>
+            </div>
+
+            <div className="p-3 rounded-lg bg-slate-900/70 border border-slate-800 text-xs text-slate-300">
+              <strong className="text-slate-100">Campos opcionales:</strong> El{' '}
+              <span className="font-mono text-blue-300">Número de Medidor</span> (acepta{' '}
+              <span className="font-mono">medidorNumero</span>, <span className="font-mono">Número de Medidor</span>,{' '}
+              <span className="font-mono">N° Medidor</span>, <span className="font-mono">Nro Medidor</span>) y la{' '}
+              <span className="font-mono text-blue-300">Lectura Máxima</span> son opcionales. Si no incluye medidor,
+              el suministro se registrará sin medidor asignado.
             </div>
 
             {validations.length > 0 && (

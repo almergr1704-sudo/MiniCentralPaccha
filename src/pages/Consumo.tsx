@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   Ban,
@@ -10,6 +10,7 @@ import {
   Edit3,
   FileSpreadsheet,
   FileText,
+  Gauge,
   Image as ImageIcon,
   MessageCircle,
   Plus,
@@ -45,7 +46,11 @@ import {
   EvidencePreviewModal,
 } from '../components/consumo/ConsumoModals';
 import { useFirestoreSyncStatus } from '../hooks/useFirestoreSyncStatus';
-import { calculateKwhConsumption, calculateMonthlyConsumptionBilling } from '../lib/billing';
+import {
+  calculateKwhConsumption,
+  calculateMonthlyConsumptionBilling,
+  ROLLOVER_MISSING_MAX_ERROR,
+} from '../lib/billing';
 import { exportRowsToExcel, exportTableToPdf } from '../lib/exportUtils';
 import { compressEvidenceImage } from '../lib/imageCompression';
 import { removePendingReading } from '../lib/offlineQueue';
@@ -83,6 +88,7 @@ const PAGE_SIZE = 25;
 export default function Consumo() {
   const { user, userRole } = useAuth();
   const { confirm } = useConfirm();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const readOnly = isReadOnlyRole(userRole);
   const canCreateOrEditReading = userRole === 'ADMIN' || userRole === 'OPERATOR';
@@ -131,7 +137,7 @@ export default function Consumo() {
   const [lecturaAnterior, setLecturaAnterior] = useState('0');
   const [lecturaActual, setLecturaActual] = useState('');
   const [reinicioMedidor, setReinicioMedidor] = useState(false);
-  const [lecturaMaximaOverride, setLecturaMaximaOverride] = useState('99999');
+  const [lecturaMaximaOverride, setLecturaMaximaOverride] = useState('');
   const [observacion, setObservacion] = useState('');
   const [motivoRetroactiva, setMotivoRetroactiva] = useState('');
   const [photoBlob, setPhotoBlob] = useState<Blob | null>(null);
@@ -240,7 +246,11 @@ export default function Consumo() {
     }
 
     if (selectedMeter) {
-      setLecturaMaximaOverride(String(selectedMeter.lecturaMaxima));
+      setLecturaMaximaOverride(
+        selectedMeter.lecturaMaxima != null ? String(selectedMeter.lecturaMaxima) : ''
+      );
+    } else {
+      setLecturaMaximaOverride('');
     }
   }, [selectedSupply, selectedMeter, consumptions, mes]);
 
@@ -316,15 +326,19 @@ export default function Consumo() {
     );
   }, [consumptions, selectedSupply, mes]);
 
+  const supplyHasMeter = Boolean(selectedSupply?.medidorActualId);
+
   const kwhPreview = useMemo(() => {
     const ant = Number(lecturaAnterior) || 0;
-    const act = Number(lecturaActual) || 0;
-    const max = Number(lecturaMaximaOverride) || 99999;
+    const hasActual = lecturaActual.trim() !== '';
+    const act = hasActual ? Number(lecturaActual) || 0 : ant;
+    const maxTrim = lecturaMaximaOverride.trim();
+    const max = maxTrim === '' ? null : Number(maxTrim);
     return calculateKwhConsumption({
       lecturaAnterior: ant,
       lecturaActual: act,
       reinicioMedidor,
-      lecturaMaxima: max,
+      lecturaMaxima: max !== null && !Number.isNaN(max) ? max : null,
     });
   }, [lecturaAnterior, lecturaActual, reinicioMedidor, lecturaMaximaOverride]);
 
@@ -373,25 +387,36 @@ export default function Consumo() {
       return;
     }
 
+    if (!selectedSupply.medidorActualId) {
+      toast.error('Este suministro no tiene medidor asignado. Asigne un medidor antes de registrar lecturas.');
+      return;
+    }
+
     const ant = Number(lecturaAnterior);
     const act = Number(lecturaActual);
-    const max = Number(lecturaMaximaOverride);
+    const maxTrim = lecturaMaximaOverride.trim();
+    const max = maxTrim === '' ? null : Number(maxTrim);
 
     if (Number.isNaN(ant) || ant < 0 || Number.isNaN(act) || act < 0) {
       toast.error('Ingrese lecturas numéricas válidas (>= 0).');
       return;
     }
 
-    if (act < ant && !reinicioMedidor) {
-      toast.error(
-        'La lectura actual es menor que la anterior. Active "Reinicio de medidor a cero" si corresponde.'
-      );
-      return;
-    }
-
-    if (reinicioMedidor && (Number.isNaN(max) || max < ant)) {
-      toast.error('La lectura máxima debe ser >= lectura anterior para calcular el reinicio.');
-      return;
+    if (act < ant) {
+      if (max === null || Number.isNaN(max)) {
+        toast.error(ROLLOVER_MISSING_MAX_ERROR);
+        return;
+      }
+      if (!reinicioMedidor) {
+        toast.error(
+          'La lectura actual es menor que la anterior. Active "Reinicio de medidor a cero" si corresponde.'
+        );
+        return;
+      }
+      if (max < ant) {
+        toast.error('La lectura máxima debe ser >= lectura anterior para calcular el reinicio.');
+        return;
+      }
     }
 
     if (duplicateReadingInMonth) {
@@ -426,7 +451,7 @@ export default function Consumo() {
           clientId: selectedSupply.titularActualId,
           clientName,
           codigoSuministro: selectedSupply.codigoSuministro,
-          medidorId: selectedSupply.medidorActualId ?? undefined,
+          medidorId: selectedSupply.medidorActualId,
           mes,
           lecturaAnterior: ant,
           lecturaActual: act,
@@ -835,7 +860,8 @@ export default function Consumo() {
                       const c = clientsById.get(s.titularActualId);
                       return (
                         <option key={s.codigoSuministro} value={s.codigoSuministro}>
-                          {s.codigoSuministro} — {getClientDisplayName(c)} ({s.isSocio ? 'SOCIO' : 'USUARIO'})
+                          {s.codigoSuministro} — {getClientDisplayName(c)} ({s.isSocio ? 'SOCIO' : 'USUARIO'}
+                          {s.medidorActualId ? '' : ' · Sin medidor asignado'})
                         </option>
                       );
                     })}
@@ -865,8 +891,10 @@ export default function Consumo() {
                       >
                         {selectedSupply.faseSuministro}
                       </Badge>
-                      {selectedMeter && (
+                      {selectedMeter ? (
                         <Badge variant="default">Medidor {selectedMeter.numero}</Badge>
+                      ) : (
+                        <Badge variant="warning">Sin medidor asignado</Badge>
                       )}
                     </div>
                   )}
@@ -882,9 +910,10 @@ export default function Consumo() {
                       step="0.01"
                       min="0"
                       required
+                      disabled={Boolean(selectedSupply && !supplyHasMeter)}
                       value={lecturaAnterior}
                       onChange={(e) => setLecturaAnterior(e.target.value)}
-                      className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm font-mono text-slate-300"
+                      className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm font-mono text-slate-300 disabled:opacity-50"
                     />
                   </div>
                   <div>
@@ -896,14 +925,49 @@ export default function Consumo() {
                       step="0.01"
                       min="0"
                       required
+                      disabled={Boolean(selectedSupply && !supplyHasMeter)}
                       value={lecturaActual}
                       onChange={(e) => setLecturaActual(e.target.value)}
                       placeholder="0.00"
-                      className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+                      className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm font-mono text-slate-100 disabled:opacity-50"
                     />
                   </div>
                 </div>
               </div>
+
+              {selectedSupply && !supplyHasMeter && (
+                <div className="p-4 rounded-xl bg-[#F59E0B]/10 border border-[#F59E0B]/40 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 text-xs text-amber-200">
+                    <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-semibold text-amber-100">Sin medidor asignado</p>
+                      <p className="text-amber-200/90 mt-0.5">
+                        Este suministro no tiene un medidor asignado. Asigne un medidor para habilitar el registro de lecturas.
+                      </p>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="gap-1.5 border-[#F59E0B]/50 text-amber-200 hover:bg-[#F59E0B]/20"
+                    onClick={() => {
+                      if (userRole === 'ADMIN') {
+                        navigate(
+                          `/clientes?asignarMedidor=${encodeURIComponent(selectedSupply.codigoSuministro)}`
+                        );
+                      } else {
+                        toast.error(
+                          'Solicite a un Administrador o Tesorero asignar el medidor desde el módulo Clientes.'
+                        );
+                      }
+                    }}
+                  >
+                    <Gauge className="w-4 h-4" />
+                    <span>Asignar medidor</span>
+                  </Button>
+                </div>
+              )}
 
               {/* Rollover & Evidence Photo */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
@@ -911,6 +975,7 @@ export default function Consumo() {
                   <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
                     <input
                       type="checkbox"
+                      disabled={Boolean(selectedSupply && !supplyHasMeter)}
                       checked={reinicioMedidor}
                       onChange={(e) => setReinicioMedidor(e.target.checked)}
                       className="rounded border-slate-600 bg-slate-900 text-[#3B82F6]"
@@ -930,8 +995,12 @@ export default function Consumo() {
                         min="1"
                         value={lecturaMaximaOverride}
                         onChange={(e) => setLecturaMaximaOverride(e.target.value)}
+                        placeholder="Vacío = sin límite"
                         className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
                       />
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Opcional. Solo si el medidor reinicia a cero
+                      </p>
                     </div>
                   )}
 
@@ -939,10 +1008,11 @@ export default function Consumo() {
                     <label className="block text-xs text-slate-400 mb-1">Observación</label>
                     <input
                       type="text"
+                      disabled={Boolean(selectedSupply && !supplyHasMeter)}
                       value={observacion}
                       onChange={(e) => setObservacion(e.target.value)}
                       placeholder="Notas de lectura en campo..."
-                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100 disabled:opacity-50"
                     />
                   </div>
                 </div>
@@ -957,6 +1027,7 @@ export default function Consumo() {
                         type="file"
                         accept="image/*"
                         capture="environment"
+                        disabled={Boolean(selectedSupply && !supplyHasMeter)}
                         onChange={(e) => void handlePhotoChange(e)}
                         className="hidden"
                       />
@@ -989,6 +1060,14 @@ export default function Consumo() {
                   )}
                 </div>
               </div>
+
+              {/* Rollover / Missing Max Error */}
+              {lecturaActual.trim() !== '' && kwhPreview.error && (
+                <div className="p-3.5 rounded-xl bg-[#EF4444]/10 border border-[#EF4444]/40 text-xs text-red-200 flex items-center gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0" />
+                  <span>{kwhPreview.error}</span>
+                </div>
+              )}
 
               {/* Duplicate / Conflict Warning */}
               {duplicateReadingInMonth && (
@@ -1027,7 +1106,7 @@ export default function Consumo() {
               )}
 
               {/* Live Billing Calculation Summary */}
-              {selectedSupply && billingPreview && (
+              {selectedSupply && supplyHasMeter && !(lecturaActual.trim() !== '' && kwhPreview.error) && billingPreview && (
                 <div className="p-4 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-wrap items-center justify-between gap-4 text-xs">
                   <div className="flex flex-wrap items-center gap-4">
                     <div>
@@ -1082,7 +1161,9 @@ export default function Consumo() {
                   disabled={
                     submittingReading ||
                     !selectedSupply ||
+                    !supplyHasMeter ||
                     Boolean(duplicateReadingInMonth) ||
+                    Boolean(lecturaActual.trim() !== '' && kwhPreview.error) ||
                     (isRetroactive && userRole !== 'ADMIN')
                   }
                   className="gap-2"

@@ -5,8 +5,14 @@ import {
   calculateKwhConsumption,
   calculateMonthlyConsumptionBilling,
   CommitteeEntity,
+  ROLLOVER_MISSING_MAX_ERROR,
 } from '../billing';
-import { GlobalSettings } from '../../schemas';
+import {
+  ConsumptionSchema,
+  GlobalSettings,
+  MedidorSchema,
+  SupplyInfoSchema,
+} from '../../schemas';
 
 const BASE_SETTINGS: GlobalSettings = {
   costoSocio: 0.45,
@@ -87,16 +93,108 @@ describe('calculateKwhConsumption', () => {
     });
     expect(res.kwh).toBe(74);
     expect(res.usedRollover).toBe(true);
+    expect(res.error).toBeUndefined();
   });
 
-  it('returns 0 when lecturaActual < lecturaAnterior without rollover flag', () => {
+  it('does NOT compute rollover and returns exact error when lecturaActual < lecturaAnterior and lecturaMaxima is null', () => {
     const res = calculateKwhConsumption({
       lecturaAnterior: 500,
       lecturaActual: 450,
       reinicioMedidor: false,
+      lecturaMaxima: null,
     });
     expect(res.kwh).toBe(0);
     expect(res.usedRollover).toBe(false);
+    expect(res.error).toBe(ROLLOVER_MISSING_MAX_ERROR);
+
+    const resWithFlag = calculateKwhConsumption({
+      lecturaAnterior: 500,
+      lecturaActual: 25,
+      reinicioMedidor: true,
+      lecturaMaxima: null,
+    });
+    expect(resWithFlag.kwh).toBe(0);
+    expect(resWithFlag.usedRollover).toBe(false);
+    expect(resWithFlag.error).toBe(ROLLOVER_MISSING_MAX_ERROR);
+  });
+
+  it('returns 0 without rollover when lecturaActual < lecturaAnterior, lecturaMaxima exists, and reinicioMedidor is false', () => {
+    const res = calculateKwhConsumption({
+      lecturaAnterior: 500,
+      lecturaActual: 450,
+      reinicioMedidor: false,
+      lecturaMaxima: 99999,
+    });
+    expect(res.kwh).toBe(0);
+    expect(res.usedRollover).toBe(false);
+    expect(res.error).toBeUndefined();
+  });
+
+  it('returns error when reinicioMedidor is true and lecturaMaxima < lecturaAnterior', () => {
+    const res = calculateKwhConsumption({
+      lecturaAnterior: 500,
+      lecturaActual: 25,
+      reinicioMedidor: true,
+      lecturaMaxima: 400,
+    });
+    expect(res.kwh).toBe(0);
+    expect(res.usedRollover).toBe(false);
+    expect(res.error).toBeTruthy();
+  });
+});
+
+describe('Optional meter and lecturaMaxima Zod schemas', () => {
+  it('allows MedidorSchema with null or omitted lecturaMaxima and SupplyInfoSchema with null medidorActualId', () => {
+    const medNull = MedidorSchema.parse({
+      numero: 'MED-1001',
+      marca: 'HEXING',
+      fase: 'MONOFASICO',
+      fechaInstalacion: '2026-04-01',
+      estado: 'ACTIVO',
+      lecturaInicial: 0,
+      lecturaMaxima: null,
+      createdByUid: 'uid_admin',
+    });
+    expect(medNull.lecturaMaxima).toBeNull();
+
+    const supplyNull = SupplyInfoSchema.parse({
+      codigoSuministro: 'SUM-0100',
+      titularActualId: 'client_1',
+      faseSuministro: 'MONOFASICO',
+      isSocio: true,
+      direccionPropia: {
+        tipoVia: 'Jr.',
+        nombreVia: 'Progreso',
+        numeroDireccion: 'S/N',
+        sector: 'Paccha Centro',
+      },
+      medidorActualId: null,
+      estado: 'ACTIVO',
+      fechaCreacion: '2026-04-01T10:00:00-05:00',
+      actualizadoEn: '2026-04-01T10:00:00-05:00',
+      createdByUid: 'uid_admin',
+    });
+    expect(supplyNull.medidorActualId).toBeNull();
+  });
+
+  it('rejects ConsumptionSchema rollover when lecturaMaximaUtilizada is null', () => {
+    const parsed = ConsumptionSchema.safeParse({
+      clientId: 'client_1',
+      codigoSuministro: 'SUM-0100',
+      mes: '2026-04',
+      fechaLectura: '2026-04-15T10:00:00-05:00',
+      lecturaAnterior: 500,
+      lecturaActual: 20,
+      reinicioMedidor: true,
+      lecturaMaximaUtilizada: null,
+      kwh: 0,
+      montoCalculado: 10,
+      saldo: 10,
+      estadoPago: 'PENDIENTE',
+      reciboNo: 'REC-2026-04-0001',
+      createdByUid: 'uid_op',
+    });
+    expect(parsed.success).toBe(false);
   });
 });
 

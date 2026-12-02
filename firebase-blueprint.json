@@ -81,7 +81,7 @@
         "historialCambios": { "type": "array" },
         "createdByUid": { "type": "string", "maxLength": 128 }
       },
-      "required": ["numero", "marca", "fase", "fechaInstalacion", "estado", "lecturaInicial", "lecturaMaxima", "createdByUid"]
+      "required": ["numero", "marca", "fase", "fechaInstalacion", "estado", "lecturaInicial", "createdByUid"]
     },
     "Consumption": {
       "title": "Consumption",

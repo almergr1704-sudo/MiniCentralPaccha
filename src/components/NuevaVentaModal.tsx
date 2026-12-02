@@ -78,7 +78,7 @@ export function NuevaVentaModal({
   const [medidorNumero, setMedidorNumero] = useState('');
   const [medidorMarca, setMedidorMarca] = useState('HEXING');
   const [medidorLecturaInicial, setMedidorLecturaInicial] = useState('0');
-  const [medidorLecturaMaxima, setMedidorLecturaMaxima] = useState('99999');
+  const [medidorLecturaMaxima, setMedidorLecturaMaxima] = useState('');
 
   const [montoInstalacion, setMontoInstalacion] = useState<string>(
     String(settings.ventaNuevoServicio ?? 150)
@@ -146,7 +146,7 @@ export function NuevaVentaModal({
     setMedidorNumero('');
     setMedidorMarca('HEXING');
     setMedidorLecturaInicial('0');
-    setMedidorLecturaMaxima('99999');
+    setMedidorLecturaMaxima('');
     setMontoInstalacion(String(settings.ventaNuevoServicio ?? 150));
     setMetodoPago('EFECTIVO');
     setObservaciones('');
@@ -212,19 +212,35 @@ export function NuevaVentaModal({
       return;
     }
 
-    if (medidorNumero.trim().length < 3 || medidorMarca.trim().length < 2) {
-      toast.error('Ingrese el número y marca del medidor.');
-      return;
+    const cleanMedidorNum = medidorNumero.trim();
+    const hasMeter = cleanMedidorNum.length > 0;
+    const cleanMedidorMarca = medidorMarca.trim();
+
+    let lecturaIni: number | undefined;
+    let lecturaMax: number | null = null;
+
+    if (hasMeter) {
+      if (cleanMedidorNum.length < 3 || cleanMedidorMarca.length < 2) {
+        toast.error('Si ingresa un número de medidor, debe tener al menos 3 caracteres y especificar la marca.');
+        return;
+      }
+      lecturaIni = Number(medidorLecturaInicial);
+      if (Number.isNaN(lecturaIni) || lecturaIni < 0) {
+        toast.error('La lectura inicial debe ser mayor o igual a 0.');
+        return;
+      }
+      const rawMax = medidorLecturaMaxima.trim();
+      if (rawMax !== '') {
+        const parsedMax = Number(rawMax);
+        if (Number.isNaN(parsedMax) || parsedMax <= 0) {
+          toast.error('La lectura máxima debe ser mayor a 0 o dejarse vacía.');
+          return;
+        }
+        lecturaMax = parsedMax;
+      }
     }
 
-    const lecturaIni = Number(medidorLecturaInicial);
-    const lecturaMax = Number(medidorLecturaMaxima);
     const monto = Number(montoInstalacion);
-
-    if (Number.isNaN(lecturaIni) || lecturaIni < 0 || Number.isNaN(lecturaMax) || lecturaMax <= 0) {
-      toast.error('La lectura inicial (>= 0) y lectura máxima (> 0) deben ser válidas.');
-      return;
-    }
     if (Number.isNaN(monto) || monto < 0) {
       toast.error('El monto de instalación debe ser mayor o igual a 0.');
       return;
@@ -257,7 +273,13 @@ export function NuevaVentaModal({
           </p>
           <p>
             <span className="text-slate-400">Medidor:</span>{' '}
-            <strong className="text-slate-100">{medidorNumero.trim().toUpperCase()}</strong> ({medidorMarca.trim()})
+            {hasMeter ? (
+              <>
+                <strong className="text-slate-100">{cleanMedidorNum.toUpperCase()}</strong> ({cleanMedidorMarca})
+              </>
+            ) : (
+              <strong className="text-amber-300">Sin medidor asignado</strong>
+            )}
           </p>
           <p>
             <span className="text-slate-400">Cobro total:</span>{' '}
@@ -308,10 +330,10 @@ export function NuevaVentaModal({
           direccionSuministro: supplyAddr,
           tipoServicio,
           faseSuministro,
-          medidorNumero,
-          medidorMarca,
-          medidorLecturaInicial: lecturaIni,
-          medidorLecturaMaxima: lecturaMax,
+          medidorNumero: hasMeter ? cleanMedidorNum : undefined,
+          medidorMarca: hasMeter ? cleanMedidorMarca : undefined,
+          medidorLecturaInicial: hasMeter ? lecturaIni : undefined,
+          medidorLecturaMaxima: hasMeter ? lecturaMax : null,
           montoInstalacion: monto,
           metodoPago,
           observaciones,
@@ -334,8 +356,8 @@ export function NuevaVentaModal({
         tipoServicio,
         codigoSuministro: result.codigoSuministro,
         faseSuministro,
-        medidorNumero: medidorNumero.trim().toUpperCase(),
-        medidorMarca: medidorMarca.trim(),
+        medidorNumero: hasMeter ? cleanMedidorNum.toUpperCase() : null,
+        medidorMarca: hasMeter ? cleanMedidorMarca : null,
         direccionCompleta: formatStructuredAddress(supplyAddr),
         montoTotal: monto,
         metodoPago,
@@ -801,61 +823,75 @@ export function NuevaVentaModal({
           <section className="space-y-4">
             <h3 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
               <Gauge className="w-4 h-4 text-[#F59E0B]" />
-              <span>3. Medidor Eléctrico Asignado</span>
+              <span>3. Medidor Eléctrico Asignado (Opcional)</span>
             </h3>
 
-            <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800 grid grid-cols-1 sm:grid-cols-4 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-400 mb-1">
-                  Número de Medidor *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={medidorNumero}
-                  onChange={(e) => setMedidorNumero(e.target.value.toUpperCase())}
-                  className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
-                  placeholder="MED-10045"
-                />
+            <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-400 mb-1">
+                    Número de Medidor
+                  </label>
+                  <input
+                    type="text"
+                    value={medidorNumero}
+                    onChange={(e) => setMedidorNumero(e.target.value.toUpperCase())}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
+                    placeholder="Opcional (ej. MED-10045)"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-400 mb-1">
+                    {medidorNumero.trim().length > 0 ? 'Marca *' : 'Marca'}
+                  </label>
+                  <input
+                    type="text"
+                    required={medidorNumero.trim().length > 0}
+                    disabled={medidorNumero.trim().length === 0}
+                    value={medidorMarca}
+                    onChange={(e) => setMedidorMarca(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100 disabled:opacity-50 disabled:cursor-not-allowed"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-400 mb-1">
+                    Lectura Inicial (kWh)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    required={medidorNumero.trim().length > 0}
+                    disabled={medidorNumero.trim().length === 0}
+                    value={medidorLecturaInicial}
+                    onChange={(e) => setMedidorLecturaInicial(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100 disabled:opacity-50 disabled:cursor-not-allowed"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-400 mb-1">
+                    Lectura Máxima (Reinicio)
+                  </label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    disabled={medidorNumero.trim().length === 0}
+                    value={medidorLecturaMaxima}
+                    onChange={(e) => setMedidorLecturaMaxima(e.target.value)}
+                    placeholder="Vacío = sin límite"
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100 disabled:opacity-50 disabled:cursor-not-allowed"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Opcional. Solo si el medidor reinicia a cero
+                  </p>
+                </div>
               </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-400 mb-1">Marca *</label>
-                <input
-                  type="text"
-                  required
-                  value={medidorMarca}
-                  onChange={(e) => setMedidorMarca(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-100"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-400 mb-1">
-                  Lectura Inicial (kWh)
-                </label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  required
-                  value={medidorLecturaInicial}
-                  onChange={(e) => setMedidorLecturaInicial(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-400 mb-1">
-                  Lectura Máxima (Reinicio)
-                </label>
-                <input
-                  type="number"
-                  step="1"
-                  min="1"
-                  required
-                  value={medidorLecturaMaxima}
-                  onChange={(e) => setMedidorLecturaMaxima(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
-                />
-              </div>
+              {medidorNumero.trim().length === 0 && (
+                <p className="text-xs text-slate-400">
+                  Si deja el número de medidor vacío, el suministro se creará sin medidor asignado y podrá asignarle uno después desde Clientes.
+                </p>
+              )}
             </div>
           </section>
 

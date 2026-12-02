@@ -16,6 +16,7 @@ import {
   calculateKwhConsumption,
   calculateMonthlyConsumptionBilling,
   CommitteeEntity,
+  ROLLOVER_MISSING_MAX_ERROR,
 } from '../lib/billing';
 import {
   PendingOfflineReading,
@@ -110,12 +111,12 @@ export interface RegisterReadingInput {
   clientId: string;
   clientName: string;
   codigoSuministro: string;
-  medidorId?: string;
+  medidorId?: string | null;
   mes: string;
   lecturaAnterior: number;
   lecturaActual: number;
   reinicioMedidor: boolean;
-  lecturaMaxima?: number;
+  lecturaMaxima?: number | null;
   isSocio: boolean;
   faseSuministro: 'MONOFASICO' | 'TRIFASICO';
   settings: GlobalSettings;
@@ -146,6 +147,9 @@ export async function registerConsumptionOnline(
   input: RegisterReadingInput,
   actor: ActorInfo
 ): Promise<{ consumptionId: string; reciboNo: string; montoCalculado: number }> {
+  if (!input.medidorId) {
+    throw new Error('Este suministro no tiene medidor asignado. Asigne un medidor antes de registrar lecturas.');
+  }
   const nowLima = getLimaIsoTimestamp();
   const kwhCalc = calculateKwhConsumption({
     lecturaAnterior: input.lecturaAnterior,
@@ -153,6 +157,10 @@ export async function registerConsumptionOnline(
     reinicioMedidor: input.reinicioMedidor,
     lecturaMaxima: input.lecturaMaxima,
   });
+
+  if (kwhCalc.error) {
+    throw new Error(kwhCalc.error);
+  }
 
   if (input.lecturaActual < input.lecturaAnterior && !input.reinicioMedidor) {
     throw new Error(
@@ -259,7 +267,7 @@ export async function registerConsumptionOnline(
         fechaLectura: nowLima,
         lecturaAnterior: Number(input.lecturaAnterior),
         lecturaActual: Number(input.lecturaActual),
-        ...(input.reinicioMedidor
+        ...(input.reinicioMedidor && input.lecturaMaxima != null
           ? {
               reinicioMedidor: true,
               lecturaMaximaUtilizada: Number(input.lecturaMaxima),
@@ -334,12 +342,24 @@ export async function registerReadingSmart(
   reciboNo?: string;
   montoCalculado: number;
 }> {
+  if (!input.medidorId) {
+    throw new Error('Este suministro no tiene medidor asignado. Asigne un medidor antes de registrar lecturas.');
+  }
   const kwhCalc = calculateKwhConsumption({
     lecturaAnterior: input.lecturaAnterior,
     lecturaActual: input.lecturaActual,
     reinicioMedidor: input.reinicioMedidor,
     lecturaMaxima: input.lecturaMaxima,
   });
+
+  if (kwhCalc.error) {
+    throw new Error(kwhCalc.error);
+  }
+  if (input.lecturaActual < input.lecturaAnterior && !input.reinicioMedidor) {
+    throw new Error(
+      'La lectura actual es menor a la anterior. Active "Reinicio de medidor a cero" si dio la vuelta completa.'
+    );
+  }
 
   const billing = calculateMonthlyConsumptionBilling({
     kwh: kwhCalc.kwh,
@@ -358,13 +378,13 @@ export async function registerReadingSmart(
       codigoSuministro: input.codigoSuministro,
       clientId: input.clientId,
       clientName: input.clientName,
-      medidorId: input.medidorId,
+      medidorId: input.medidorId ?? undefined,
       mes: input.mes,
       fechaLectura: getLimaIsoTimestamp(),
       lecturaAnterior: input.lecturaAnterior,
       lecturaActual: input.lecturaActual,
       reinicioMedidor: input.reinicioMedidor,
-      lecturaMaximaUtilizada: input.lecturaMaxima,
+      lecturaMaximaUtilizada: input.lecturaMaxima ?? undefined,
       kwh: billing.kwh,
       montoCalculado: billing.montoFinal,
       exoneradoComite: billing.exoneradoComite,
@@ -471,7 +491,7 @@ export async function editConsumptionReading(params: {
   supply: SupplyInfoRecord;
   newLecturaActual: number;
   reinicioMedidor: boolean;
-  lecturaMaxima?: number;
+  lecturaMaxima?: number | null;
   motivoEdicion: string;
   observacion?: string;
   settings: GlobalSettings;
@@ -496,6 +516,12 @@ export async function editConsumptionReading(params: {
     reinicioMedidor: params.reinicioMedidor,
     lecturaMaxima: params.lecturaMaxima,
   });
+  if (kwhCalc.error) {
+    throw new Error(kwhCalc.error);
+  }
+  if (params.newLecturaActual < params.consumption.lecturaAnterior && !params.reinicioMedidor) {
+    throw new Error('La lectura actual no puede ser menor a la anterior sin reinicio de medidor.');
+  }
 
   const billing = calculateMonthlyConsumptionBilling({
     kwh: kwhCalc.kwh,
@@ -557,9 +583,9 @@ export async function editConsumptionReading(params: {
       tx.update(refDoc, {
         lecturaActual: Number(params.newLecturaActual),
         reinicioMedidor: Boolean(params.reinicioMedidor),
-        ...(params.reinicioMedidor && params.lecturaMaxima
+        ...(params.reinicioMedidor && params.lecturaMaxima != null
           ? { lecturaMaximaUtilizada: Number(params.lecturaMaxima) }
-          : {}),
+          : { lecturaMaximaUtilizada: null }),
         kwh: billing.kwh,
         montoCalculado: billing.montoFinal,
         saldo: billing.montoFinal,
@@ -834,7 +860,7 @@ export interface ParsedConsumptionImportRow {
   lecturaAnterior: number;
   lecturaActual: number;
   reinicioMedidor: boolean;
-  lecturaMaxima?: number;
+  lecturaMaxima?: number | null;
   observacion?: string;
 }
 
@@ -845,6 +871,14 @@ export interface ConsumptionImportValidation {
   valid: boolean;
   error?: string;
   parsed?: ParsedConsumptionImportRow;
+}
+
+function normalizeConsumptionHeader(header: string): string {
+  return header
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
 }
 
 export function validateConsumptionImportRows(params: {
@@ -863,11 +897,16 @@ export function validateConsumptionImportRows(params: {
 
   return params.rawRows.map((raw, idx) => {
     const rowNumber = idx + 2;
+    const normalizedEntries = Object.entries(raw).map(([k, v]) => [
+      normalizeConsumptionHeader(k),
+      v,
+    ] as const);
     const getCol = (...names: string[]): string => {
       for (const n of names) {
-        const key = Object.keys(raw).find((k) => k.trim().toLowerCase() === n.toLowerCase());
-        if (key !== undefined && raw[key] !== undefined && raw[key] !== null) {
-          return String(raw[key]).trim();
+        const target = normalizeConsumptionHeader(n);
+        const found = normalizedEntries.find(([k]) => k === target);
+        if (found && found[1] !== undefined && found[1] !== null) {
+          return String(found[1]).trim();
         }
       }
       return '';
@@ -879,16 +918,27 @@ export function validateConsumptionImportRows(params: {
     const lecturaActualRaw = getCol('lecturaActual', 'lectura_actual');
     const reinicioRaw = getCol('reinicioMedidor', 'reinicio').toUpperCase();
     const reinicioMedidor = ['SI', 'SÍ', 'TRUE', '1'].includes(reinicioRaw);
-    const lecturaMaximaRaw = getCol('lecturaMaxima', 'lectura_maxima');
+    const lecturaMaximaRaw = getCol('lecturaMaxima', 'lectura_maxima', 'Lectura Máxima');
     const observacion = getCol('observacion', 'observaciones');
 
-    if (!codigoSuministro || !params.suppliesByCode.has(codigoSuministro)) {
+    const supplyRecord = codigoSuministro ? params.suppliesByCode.get(codigoSuministro) : undefined;
+    if (!supplyRecord) {
       return {
         rowNumber,
         supply: codigoSuministro,
         mes,
         valid: false,
         error: `Suministro "${codigoSuministro || 'vacío'}" no existe en suppliesInfo.`,
+      };
+    }
+
+    if (!supplyRecord.medidorActualId) {
+      return {
+        rowNumber,
+        supply: codigoSuministro,
+        mes,
+        valid: false,
+        error: `Suministro ${codigoSuministro} sin medidor asignado. Asigne un medidor primero.`,
       };
     }
 
@@ -925,7 +975,7 @@ export function validateConsumptionImportRows(params: {
 
     const lecturaAnterior = Number(lecturaAnteriorRaw);
     const lecturaActual = Number(lecturaActualRaw);
-    const lecturaMaxima = lecturaMaximaRaw ? Number(lecturaMaximaRaw) : undefined;
+    const lecturaMaxima = lecturaMaximaRaw ? Number(lecturaMaximaRaw) : null;
 
     if (Number.isNaN(lecturaAnterior) || lecturaAnterior < 0 || Number.isNaN(lecturaActual) || lecturaActual < 0) {
       return {
@@ -934,6 +984,16 @@ export function validateConsumptionImportRows(params: {
         mes,
         valid: false,
         error: 'Lecturas deben ser números >= 0.',
+      };
+    }
+
+    if (lecturaActual < lecturaAnterior && (lecturaMaxima === null || Number.isNaN(lecturaMaxima))) {
+      return {
+        rowNumber,
+        supply: codigoSuministro,
+        mes,
+        valid: false,
+        error: ROLLOVER_MISSING_MAX_ERROR,
       };
     }
 
@@ -947,7 +1007,7 @@ export function validateConsumptionImportRows(params: {
       };
     }
 
-    if (reinicioMedidor && (!lecturaMaxima || lecturaMaxima < lecturaAnterior)) {
+    if (reinicioMedidor && (lecturaMaxima === null || Number.isNaN(lecturaMaxima) || lecturaMaxima < lecturaAnterior)) {
       return {
         rowNumber,
         supply: codigoSuministro,

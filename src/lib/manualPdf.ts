@@ -76,11 +76,11 @@ export async function generateUserManualPDF(): Promise<void> {
       ],
       [
         '2. Nueva Venta (Clientes)',
-        'Desde Dashboard o Gestión de Clientes -> "Nueva Venta". Registra cliente o busca existente, asigna suministro/medidor únicos y emite comprobante VS-AAAA en transacción atómica.',
+        'Desde Dashboard o Gestión de Clientes -> "Nueva Venta". Registra cliente o busca existente, asigna suministro único (medidor y lectura máxima opcionales) y emite comprobante VS-AAAA en transacción atómica.',
       ],
       [
         '3. Lecturas y Facturación',
-        'Registra lectura mensual (calcula kWh con soporte de vuelta a cero mediante lecturaMaxima, aplica mínimo, recargo trifásico y exoneración prorrateada de Comité). Sin internet guarda en IndexedDB.',
+        'Registra lectura mensual (suministros sin medidor muestran "Sin medidor asignado" hasta asignar uno; calcula kWh con soporte de vuelta a cero si el medidor tiene lecturaMaxima, aplica mínimo, recargo trifásico y exoneración de Comité). Sin internet guarda en IndexedDB.',
       ],
       [
         '4. Cobranza, Reversa y Corte',

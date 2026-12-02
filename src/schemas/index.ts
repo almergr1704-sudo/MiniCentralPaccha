@@ -212,7 +212,7 @@ export const MedidorSchema = z.object({
   fechaInstalacion: z.string().regex(YYYY_MM_DD_REGEX),
   estado: MeterStatusEnum,
   lecturaInicial: z.number().min(0),
-  lecturaMaxima: z.number().positive(),
+  lecturaMaxima: z.number().positive().nullable().optional(),
   codigoSuministroActual: z.string().regex(SUPPLY_CODE_REGEX).nullable().optional(),
   historialCambios: z.array(MeterChangeEntrySchema).max(50).default([]),
   createdByUid: z.string().regex(ID_REGEX),
@@ -225,13 +225,13 @@ export const ConsumptionSchema = z
     id: z.string().regex(ID_REGEX).optional(),
     clientId: z.string().regex(ID_REGEX),
     codigoSuministro: z.string().regex(SUPPLY_CODE_REGEX),
-    medidorId: z.string().regex(ID_REGEX).optional(),
+    medidorId: z.string().regex(ID_REGEX).nullable().optional(),
     mes: z.string().regex(YYYY_MM_REGEX, 'Formato de mes debe ser YYYY-MM.'),
     fechaLectura: z.string().min(10).max(40),
     lecturaAnterior: z.number().min(0),
     lecturaActual: z.number().min(0),
     reinicioMedidor: z.boolean().optional(),
-    lecturaMaximaUtilizada: z.number().positive().optional(),
+    lecturaMaximaUtilizada: z.number().positive().nullable().optional(),
     kwh: z.number().min(0),
     montoCalculado: z.number().min(0),
     saldo: z.number().min(0),
@@ -258,12 +258,24 @@ export const ConsumptionSchema = z
     createdByUid: z.string().regex(ID_REGEX),
   })
   .superRefine((data, ctx) => {
-    if (data.lecturaActual < data.lecturaAnterior && !data.reinicioMedidor) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['lecturaActual'],
-        message: 'La lectura actual no puede ser menor a la lectura anterior salvo reinicio de medidor.',
-      });
+    if (data.lecturaActual < data.lecturaAnterior) {
+      if (!data.reinicioMedidor) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['lecturaActual'],
+          message: 'La lectura actual no puede ser menor a la lectura anterior salvo reinicio de medidor.',
+        });
+      } else if (
+        data.lecturaMaximaUtilizada == null ||
+        data.lecturaMaximaUtilizada < data.lecturaAnterior
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['lecturaMaximaUtilizada'],
+          message:
+            'La lectura es menor a la anterior. Registre la lectura máxima del medidor o use Cambio de medidor.',
+        });
+      }
     }
     if (data.saldo > data.montoCalculado) {
       ctx.addIssue({

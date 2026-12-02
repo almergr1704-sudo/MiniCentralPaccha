@@ -129,7 +129,7 @@ service cloud.firestore {
     }
 
     function isValidMedidor(data) {
-      return data.keys().hasAll(['numero', 'marca', 'fase', 'fechaInstalacion', 'estado', 'lecturaInicial', 'lecturaMaxima', 'createdByUid'])
+      return data.keys().hasAll(['numero', 'marca', 'fase', 'fechaInstalacion', 'estado', 'lecturaInicial', 'createdByUid'])
         && data.keys().hasOnly(['numero', 'marca', 'fase', 'fechaInstalacion', 'estado', 'lecturaInicial', 'lecturaMaxima', 'codigoSuministroActual', 'historialCambios', 'createdByUid'])
         && data.numero is string && data.numero.size() >= 3 && data.numero.size() <= 40
         && data.marca is string && data.marca.size() >= 2 && data.marca.size() <= 60
@@ -137,7 +137,7 @@ service cloud.firestore {
         && data.fechaInstalacion is string && data.fechaInstalacion.matches('^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$')
         && data.estado in ['ACTIVO', 'INACTIVO', 'AVERIADO', 'RETIRADO']
         && isNonNegNumber(data.lecturaInicial)
-        && (data.lecturaMaxima is int || data.lecturaMaxima is float) && data.lecturaMaxima > 0
+        && (!('lecturaMaxima' in data) || data.lecturaMaxima == null || ((data.lecturaMaxima is int || data.lecturaMaxima is float) && data.lecturaMaxima > 0))
         && (!('codigoSuministroActual' in data) || data.codigoSuministroActual == null || (data.codigoSuministroActual is string && data.codigoSuministroActual.matches('^[A-Z0-9-]{3,32}$')))
         && (!('historialCambios' in data) || (data.historialCambios is list && data.historialCambios.size() <= 50))
         && isValidId(data.createdByUid);
@@ -148,14 +148,14 @@ service cloud.firestore {
         && data.keys().hasOnly(['clientId', 'codigoSuministro', 'medidorId', 'mes', 'fechaLectura', 'lecturaAnterior', 'lecturaActual', 'reinicioMedidor', 'lecturaMaximaUtilizada', 'kwh', 'montoCalculado', 'saldo', 'estadoPago', 'reciboNo', 'evidenciaUrl', 'evidenciaPath', 'observacion', 'motivoAnulacion', 'esRetroactiva', 'motivoRetroactiva', 'motivoEdicion', 'editedByUid', 'editedAt', 'fechaPago', 'comprobantePago', 'metodoPago', 'montoMora', 'moraPagada', 'exoneradoComite', 'diasExonerados', 'descuentoExoneracion', 'ultimaReversaTxId', 'createdByUid'])
         && isValidId(data.clientId)
         && data.codigoSuministro is string && data.codigoSuministro.matches('^[A-Z0-9-]{3,32}$')
-        && (!('medidorId' in data) || isValidId(data.medidorId))
+        && (!('medidorId' in data) || data.medidorId == null || isValidId(data.medidorId))
         && data.mes is string && data.mes.matches('^\\d{4}-(0[1-9]|1[0-2])$')
         && data.fechaLectura is string && data.fechaLectura.size() >= 10 && data.fechaLectura.size() <= 40
         && isNonNegNumber(data.lecturaAnterior)
         && isNonNegNumber(data.lecturaActual)
-        && (data.lecturaActual >= data.lecturaAnterior || (('reinicioMedidor' in data) && data.reinicioMedidor == true))
+        && (data.lecturaActual >= data.lecturaAnterior || (('reinicioMedidor' in data) && data.reinicioMedidor == true && ('lecturaMaximaUtilizada' in data) && (data.lecturaMaximaUtilizada is int || data.lecturaMaximaUtilizada is float) && data.lecturaMaximaUtilizada >= data.lecturaAnterior))
         && (!('reinicioMedidor' in data) || data.reinicioMedidor is bool)
-        && (!('lecturaMaximaUtilizada' in data) || ((data.lecturaMaximaUtilizada is int || data.lecturaMaximaUtilizada is float) && data.lecturaMaximaUtilizada > 0))
+        && (!('lecturaMaximaUtilizada' in data) || data.lecturaMaximaUtilizada == null || ((data.lecturaMaximaUtilizada is int || data.lecturaMaximaUtilizada is float) && data.lecturaMaximaUtilizada > 0))
         && isNonNegNumber(data.kwh)
         && isNonNegNumber(data.montoCalculado)
         && isNonNegNumber(data.saldo)

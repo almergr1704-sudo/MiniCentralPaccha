@@ -60,7 +60,7 @@ export function EditConsumptionModal({
   const { confirm } = useConfirm();
   const [lecturaActual, setLecturaActual] = useState('0');
   const [reinicioMedidor, setReinicioMedidor] = useState(false);
-  const [lecturaMaxima, setLecturaMaxima] = useState('99999');
+  const [lecturaMaxima, setLecturaMaxima] = useState('');
   const [motivoEdicion, setMotivoEdicion] = useState('');
   const [observacion, setObservacion] = useState('');
   const [saving, setSaving] = useState(false);
@@ -70,7 +70,11 @@ export function EditConsumptionModal({
       setLecturaActual(String(consumption.lecturaActual));
       setReinicioMedidor(Boolean(consumption.reinicioMedidor));
       setLecturaMaxima(
-        String(consumption.lecturaMaximaUtilizada || meter?.lecturaMaxima || 99999)
+        consumption.lecturaMaximaUtilizada != null
+          ? String(consumption.lecturaMaximaUtilizada)
+          : meter?.lecturaMaxima != null
+            ? String(meter.lecturaMaxima)
+            : ''
       );
       setMotivoEdicion('');
       setObservacion(consumption.observacion || '');
@@ -80,12 +84,13 @@ export function EditConsumptionModal({
   if (!isOpen || !consumption || !supply) return null;
 
   const numActual = Number(lecturaActual) || 0;
-  const numMax = Number(lecturaMaxima) || 99999;
+  const rawMax = lecturaMaxima.trim();
+  const numMax = rawMax === '' ? null : Number(rawMax);
   const kwhCalc = calculateKwhConsumption({
     lecturaAnterior: consumption.lecturaAnterior,
     lecturaActual: numActual,
     reinicioMedidor,
-    lecturaMaxima: numMax,
+    lecturaMaxima: numMax !== null && !Number.isNaN(numMax) ? numMax : null,
   });
   const billingPreview = calculateMonthlyConsumptionBilling({
     kwh: kwhCalc.kwh,
@@ -100,6 +105,10 @@ export function EditConsumptionModal({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !userRole) return;
+    if (kwhCalc.error) {
+      toast.error(kwhCalc.error);
+      return;
+    }
     if (numActual < consumption.lecturaAnterior && !reinicioMedidor) {
       toast.error('La lectura actual no puede ser menor a la anterior sin reinicio de medidor.');
       return;
@@ -189,27 +198,37 @@ export function EditConsumptionModal({
 
           {reinicioMedidor && (
             <div>
-              <label className="block text-xs text-slate-400 mb-1">Lectura Máxima del Medidor *</label>
+              <label className="block text-xs text-slate-400 mb-1">Lectura Máxima del Medidor</label>
               <input
                 type="number"
                 step="1"
                 min="1"
-                required
                 value={lecturaMaxima}
                 onChange={(e) => setLecturaMaxima(e.target.value)}
+                placeholder="Vacío = sin límite"
                 className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm font-mono text-slate-100"
               />
+              <p className="text-[11px] text-slate-500 mt-1">
+                Opcional. Solo si el medidor reinicia a cero
+              </p>
             </div>
           )}
 
-          <div className="p-3 rounded-lg bg-[#0B0E14] border border-slate-800 flex items-center justify-between text-xs">
-            <span className="text-slate-400">
-              Nuevo Consumo: <strong className="text-slate-100">{billingPreview.kwh} kWh</strong>
-            </span>
-            <span className="text-emerald-400 font-mono font-bold">
-              {formatCurrency(billingPreview.montoFinal)}
-            </span>
-          </div>
+          {kwhCalc.error ? (
+            <div className="p-3 rounded-lg bg-[#EF4444]/10 border border-[#EF4444]/40 text-xs text-red-200 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0" />
+              <span>{kwhCalc.error}</span>
+            </div>
+          ) : (
+            <div className="p-3 rounded-lg bg-[#0B0E14] border border-slate-800 flex items-center justify-between text-xs">
+              <span className="text-slate-400">
+                Nuevo Consumo: <strong className="text-slate-100">{billingPreview.kwh} kWh</strong>
+              </span>
+              <span className="text-emerald-400 font-mono font-bold">
+                {formatCurrency(billingPreview.montoFinal)}
+              </span>
+            </div>
+          )}
 
           <div>
             <label className="block text-xs text-slate-400 mb-1">Motivo de Edición (Auditado) *</label>
@@ -238,7 +257,7 @@ export function EditConsumptionModal({
             <Button type="button" variant="outline" onClick={onClose}>
               Cancelar
             </Button>
-            <Button type="submit" disabled={saving}>
+            <Button type="submit" disabled={saving || Boolean(kwhCalc.error)}>
               {saving ? 'Guardando...' : 'Guardar Corrección'}
             </Button>
           </div>
@@ -636,7 +655,7 @@ export function ConsumptionsExcelImportModal({
           lecturaAnterior: 100,
           lecturaActual: 145,
           reinicioMedidor: 'NO',
-          lecturaMaxima: 99999,
+          lecturaMaxima: '',
           observacion: 'Lectura normal',
         },
       ],
