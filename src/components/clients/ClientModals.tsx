@@ -14,9 +14,9 @@ import {
 import { toast } from 'react-hot-toast';
 import { useAuth } from '../../contexts/AuthContext';
 import { Badge, Button, ImportSummaryModal, useConfirm } from '../ui';
-import { formatCurrency } from '../../lib/utils';
+import { formatCurrency, normalizarNombreApellido } from '../../lib/utils';
 import { formatLimaDateTime } from '../../lib/timezone';
-import { exportRowsToExcel } from '../../lib/exportUtils';
+import { exportMultiSheetExcel, exportRowsToExcel } from '../../lib/exportUtils';
 import {
   checkPendingDebt,
   ClientImportRowValidation,
@@ -53,7 +53,8 @@ export function ClientEditModal({
   const [telefono, setTelefono] = useState('');
   const [correo, setCorreo] = useState('');
   const [nombres, setNombres] = useState('');
-  const [apellidos, setApellidos] = useState('');
+  const [apellidoPaterno, setApellidoPaterno] = useState('');
+  const [apellidoMaterno, setApellidoMaterno] = useState('');
   const [razonSocial, setRazonSocial] = useState('');
   const [estado, setEstado] = useState<'ACTIVO' | 'INACTIVO' | 'PRE_CORTE' | 'CORTADO'>('ACTIVO');
   const [faseSuministro, setFaseSuministro] = useState<'MONOFASICO' | 'TRIFASICO'>('MONOFASICO');
@@ -67,7 +68,17 @@ export function ClientEditModal({
       setTelefono(client.telefono || '');
       setCorreo(client.correo || '');
       setNombres(client.nombres || '');
-      setApellidos(client.apellidos || '');
+      if (client.apellidoPaterno || client.apellidoMaterno) {
+        setApellidoPaterno(client.apellidoPaterno || '');
+        setApellidoMaterno(client.apellidoMaterno || '');
+      } else if (client.apellidos) {
+        const parts = client.apellidos.trim().split(/\s+/);
+        setApellidoPaterno(parts[0] || '');
+        setApellidoMaterno(parts.slice(1).join(' ') || '');
+      } else {
+        setApellidoPaterno('');
+        setApellidoMaterno('');
+      }
       setRazonSocial(client.razonSocial || '');
       setEstado(supply?.estado || client.estado);
       setFaseSuministro(supply?.faseSuministro || 'MONOFASICO');
@@ -84,6 +95,17 @@ export function ClientEditModal({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !userRole) return;
+
+    if (client.tipoPersona === 'PERSONA') {
+      if (!nombres.trim() || !apellidoPaterno.trim() || !apellidoMaterno.trim()) {
+        toast.error('Ingrese nombres, apellido paterno y apellido materno.');
+        return;
+      }
+    } else if (!razonSocial.trim()) {
+      toast.error('Ingrese la razón social.');
+      return;
+    }
+
     const ok = await confirm({
       title: 'Guardar cambios del registro',
       message: `¿Confirmas actualizar los datos de ${getClientDisplayName(client)}?`,
@@ -99,11 +121,21 @@ export function ClientEditModal({
         sector: sector.trim(),
         referenciaDireccion: client.direccion.referenciaDireccion || '',
       };
+
+      const normPaterno = normalizarNombreApellido(apellidoPaterno);
+      const normMaterno = normalizarNombreApellido(apellidoMaterno);
+      const derivedApellidos = normalizarNombreApellido(`${normPaterno} ${normMaterno}`);
+
       await updateClientAndSupply({
         clientId: client.id,
         clientPatch: {
           ...(client.tipoPersona === 'PERSONA'
-            ? { nombres: nombres.trim(), apellidos: apellidos.trim() }
+            ? {
+                nombres: normalizarNombreApellido(nombres),
+                apellidoPaterno: normPaterno,
+                apellidoMaterno: normMaterno,
+                apellidos: derivedApellidos,
+              }
             : { razonSocial: razonSocial.trim().toUpperCase() }),
           telefono: telefono.trim(),
           correo: correo.trim(),
@@ -146,9 +178,9 @@ export function ClientEditModal({
 
         <form onSubmit={(e) => void handleSave(e)} className="p-6 space-y-4">
           {client.tipoPersona === 'PERSONA' ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Nombres</label>
+                <label className="block text-xs text-slate-400 mb-1">Nombres *</label>
                 <input
                   type="text"
                   required
@@ -158,19 +190,29 @@ export function ClientEditModal({
                 />
               </div>
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Apellidos</label>
+                <label className="block text-xs text-slate-400 mb-1">Apellido Paterno *</label>
                 <input
                   type="text"
                   required
-                  value={apellidos}
-                  onChange={(e) => setApellidos(e.target.value)}
+                  value={apellidoPaterno}
+                  onChange={(e) => setApellidoPaterno(e.target.value)}
+                  className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Apellido Materno *</label>
+                <input
+                  type="text"
+                  required
+                  value={apellidoMaterno}
+                  onChange={(e) => setApellidoMaterno(e.target.value)}
                   className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-700 rounded-lg text-sm text-slate-100"
                 />
               </div>
             </div>
           ) : (
             <div>
-              <label className="block text-xs text-slate-400 mb-1">Razón Social</label>
+              <label className="block text-xs text-slate-400 mb-1">Razón Social *</label>
               <input
                 type="text"
                 required
@@ -1071,54 +1113,231 @@ export function ClientsExcelImportModal({
   };
 
   const handleDownloadTemplate = () => {
-    exportRowsToExcel(
+    exportMultiSheetExcel(
       [
         {
-          tipoPersona: 'PERSONA',
-          nombres: 'Juan',
-          apellidos: 'Pérez Quispe',
-          razonSocial: '',
-          dniRuc: '12345678',
-          telefono: '987654321',
-          correo: 'juan@ejemplo.com',
-          tipo: 'SOCIO',
-          estado: 'ACTIVO',
-          codigoSuministro: 'SUM-0101',
-          faseSuministro: 'MONOFASICO',
-          'Número de Medidor': 'MED-10101',
-          medidorMarca: 'HEXING',
-          lecturaInicial: 0,
-          'Lectura Máxima': '',
-          tipoVia: 'Jr.',
-          nombreVia: 'Progreso',
-          numeroDireccion: '120',
-          sector: 'Paccha Centro',
-          referenciaDireccion: '',
+          name: 'Clientes',
+          rows: [
+            {
+              'Tipo Persona (NATURAL/JURIDICA)': 'NATURAL',
+              'Nombres': 'Juan Carlos',
+              'Apellido Paterno': 'Pérez',
+              'Apellido Materno': 'Quispe',
+              'Razón Social': '',
+              'DNI/RUC': '08765432',
+              'Teléfono': '987654321',
+              'Correo': 'juan.perez@ejemplo.com',
+              'Tipo Vía': 'Jr.',
+              'Nombre de Vía': 'Progreso',
+              'Número/Mz': '120',
+              'Sector': 'Paccha Centro',
+              'Referencia': 'Frente a la plaza principal',
+              'Consentimiento Datos (SI/NO)': 'SI',
+              'Código de Suministro': '',
+              'Condición (SOCIO/USUARIO)': 'SOCIO',
+              'Fase (MONOFASICO/TRIFASICO)': 'MONOFASICO',
+              'Usar Dirección del Titular (SI/NO)': 'SI',
+              'Tipo Vía Suministro': '',
+              'Nombre de Vía Suministro': '',
+              'Número/Mz Suministro': '',
+              'Sector Suministro': '',
+              'Número de Medidor': 'MED-10101',
+              'Marca': 'HEXING',
+              'Lectura Inicial': 0,
+              'Lectura Máxima': '',
+            },
+            {
+              'Tipo Persona (NATURAL/JURIDICA)': 'JURIDICA',
+              'Nombres': '',
+              'Apellido Paterno': '',
+              'Apellido Materno': '',
+              'Razón Social': 'AGROPECUARIA PACCHA S.A.C.',
+              'DNI/RUC': '20123456789',
+              'Teléfono': '987654322',
+              'Correo': 'contacto@agropaccha.pe',
+              'Tipo Vía': 'Av.',
+              'Nombre de Vía': 'Los Libertadores',
+              'Número/Mz': 'Mz. B Lote 4',
+              'Sector': 'Paccha Alta',
+              'Referencia': 'Km 2 carretera',
+              'Consentimiento Datos (SI/NO)': 'SI',
+              'Código de Suministro': 'SUM-0205',
+              'Condición (SOCIO/USUARIO)': 'USUARIO',
+              'Fase (MONOFASICO/TRIFASICO)': 'TRIFASICO',
+              'Usar Dirección del Titular (SI/NO)': 'NO',
+              'Tipo Vía Suministro': 'Jr.',
+              'Nombre de Vía Suministro': 'Industrial',
+              'Número/Mz Suministro': 'S/N',
+              'Sector Suministro': 'Paccha Molino',
+              'Número de Medidor': '',
+              'Marca': '',
+              'Lectura Inicial': '',
+              'Lectura Máxima': '',
+            },
+          ],
         },
         {
-          tipoPersona: 'PERSONA',
-          nombres: 'María',
-          apellidos: 'Huamán Torres',
-          razonSocial: '',
-          dniRuc: '87654321',
-          telefono: '987654322',
-          correo: '',
-          tipo: 'USUARIO',
-          estado: 'ACTIVO',
-          codigoSuministro: 'SUM-0102',
-          faseSuministro: 'MONOFASICO',
-          'Número de Medidor': '',
-          medidorMarca: '',
-          lecturaInicial: '',
-          'Lectura Máxima': '',
-          tipoVia: 'Jr.',
-          nombreVia: 'Los Andes',
-          numeroDireccion: 'S/N',
-          sector: 'Paccha Centro',
-          referenciaDireccion: 'Ejemplo sin medidor ni lectura máxima (ambos opcionales)',
+          name: 'Instrucciones',
+          rows: [
+            {
+              Columna: 'Tipo Persona (NATURAL/JURIDICA)',
+              'Obligatoria / Opcional': 'Obligatoria',
+              'Valores Permitidos': 'NATURAL, JURIDICA (o PERSONA/EMPRESA)',
+              'Valor por Defecto / Reglas': 'Por defecto NATURAL. Define si se validan nombres/apellidos o razón social.',
+            },
+            {
+              Columna: 'Nombres',
+              'Obligatoria / Opcional': 'Obligatoria para NATURAL',
+              'Valores Permitidos': 'Texto (2 a 100 caracteres)',
+              'Valor por Defecto / Reglas': 'Nombres del titular. Dejar vacío si es JURIDICA.',
+            },
+            {
+              Columna: 'Apellido Paterno',
+              'Obligatoria / Opcional': 'Obligatoria para NATURAL',
+              'Valores Permitidos': 'Texto (2 a 60 caracteres)',
+              'Valor por Defecto / Reglas': 'Primer apellido del titular. Dejar vacío si es JURIDICA.',
+            },
+            {
+              Columna: 'Apellido Materno',
+              'Obligatoria / Opcional': 'Obligatoria para NATURAL',
+              'Valores Permitidos': 'Texto (2 a 60 caracteres)',
+              'Valor por Defecto / Reglas': 'Segundo apellido del titular. Dejar vacío si es JURIDICA.',
+            },
+            {
+              Columna: 'Razón Social',
+              'Obligatoria / Opcional': 'Obligatoria para JURIDICA',
+              'Valores Permitidos': 'Texto (2 a 180 caracteres)',
+              'Valor por Defecto / Reglas': 'Razón social registrada. Dejar vacío si es NATURAL.',
+            },
+            {
+              Columna: 'DNI/RUC',
+              'Obligatoria / Opcional': 'Obligatoria',
+              'Valores Permitidos': 'DNI (8 dígitos) para NATURAL, RUC (11 dígitos) para JURIDICA',
+              'Valor por Defecto / Reglas': 'Formato texto. Si DNI trae menos de 8 dígitos se completa con ceros a la izquierda. Sin duplicados.',
+            },
+            {
+              Columna: 'Teléfono',
+              'Obligatoria / Opcional': 'Obligatoria',
+              'Valores Permitidos': 'Mínimo 6 dígitos',
+              'Valor por Defecto / Reglas': 'Formato texto para preservar ceros.',
+            },
+            {
+              Columna: 'Correo',
+              'Obligatoria / Opcional': 'Opcional',
+              'Valores Permitidos': 'Correo electrónico válido',
+              'Valor por Defecto / Reglas': 'Vacío si no dispone de correo.',
+            },
+            {
+              Columna: 'Tipo Vía',
+              'Obligatoria / Opcional': 'Opcional',
+              'Valores Permitidos': 'Jr., Av., Calle, Pasaje, etc.',
+              'Valor por Defecto / Reglas': 'Por defecto "Jr." si se deja vacío.',
+            },
+            {
+              Columna: 'Nombre de Vía',
+              'Obligatoria / Opcional': 'Obligatoria',
+              'Valores Permitidos': 'Texto',
+              'Valor por Defecto / Reglas': 'Requerido para la dirección legal del titular.',
+            },
+            {
+              Columna: 'Número/Mz',
+              'Obligatoria / Opcional': 'Opcional',
+              'Valores Permitidos': 'Texto (ej: 120, Mz. A Lote 3, S/N)',
+              'Valor por Defecto / Reglas': 'Por defecto "S/N" si se deja vacío.',
+            },
+            {
+              Columna: 'Sector',
+              'Obligatoria / Opcional': 'Obligatoria',
+              'Valores Permitidos': 'Paccha Centro, Paccha Alta, etc.',
+              'Valor por Defecto / Reglas': 'Requerido para ubicación y cobranza.',
+            },
+            {
+              Columna: 'Referencia',
+              'Obligatoria / Opcional': 'Opcional',
+              'Valores Permitidos': 'Texto libre',
+              'Valor por Defecto / Reglas': 'Vacío si no se especifica.',
+            },
+            {
+              Columna: 'Consentimiento Datos (SI/NO)',
+              'Obligatoria / Opcional': 'Opcional',
+              'Valores Permitidos': 'SI, NO',
+              'Valor por Defecto / Reglas': 'Por defecto NO (Ley N° 29733).',
+            },
+            {
+              Columna: 'Código de Suministro',
+              'Obligatoria / Opcional': 'Opcional',
+              'Valores Permitidos': 'Vacío o código único (3-32 letras/números/guiones)',
+              'Valor por Defecto / Reglas': 'Vacío = autogenerado correlativo automático por el sistema (ej. S-2026-0001).',
+            },
+            {
+              Columna: 'Condición (SOCIO/USUARIO)',
+              'Obligatoria / Opcional': 'Opcional',
+              'Valores Permitidos': 'SOCIO, USUARIO',
+              'Valor por Defecto / Reglas': 'Por defecto USUARIO.',
+            },
+            {
+              Columna: 'Fase (MONOFASICO/TRIFASICO)',
+              'Obligatoria / Opcional': 'Opcional',
+              'Valores Permitidos': 'MONOFASICO, TRIFASICO',
+              'Valor por Defecto / Reglas': 'Por defecto MONOFASICO.',
+            },
+            {
+              Columna: 'Usar Dirección del Titular (SI/NO)',
+              'Obligatoria / Opcional': 'Opcional',
+              'Valores Permitidos': 'SI, NO',
+              'Valor por Defecto / Reglas': 'Por defecto SI. Si es NO, debe llenar Nombre de Vía Suministro y Sector Suministro.',
+            },
+            {
+              Columna: 'Tipo Vía Suministro',
+              'Obligatoria / Opcional': 'Opcional',
+              'Valores Permitidos': 'Jr., Av., Calle, etc.',
+              'Valor por Defecto / Reglas': 'Por defecto "Jr." (solo si Usar Dirección Titular = NO).',
+            },
+            {
+              Columna: 'Nombre de Vía Suministro',
+              'Obligatoria / Opcional': 'Condicional',
+              'Valores Permitidos': 'Texto',
+              'Valor por Defecto / Reglas': 'Obligatorio solo si Usar Dirección Titular = NO.',
+            },
+            {
+              Columna: 'Número/Mz Suministro',
+              'Obligatoria / Opcional': 'Opcional',
+              'Valores Permitidos': 'Texto',
+              'Valor por Defecto / Reglas': 'Por defecto "S/N" (solo si Usar Dirección Titular = NO).',
+            },
+            {
+              Columna: 'Sector Suministro',
+              'Obligatoria / Opcional': 'Condicional',
+              'Valores Permitidos': 'Texto',
+              'Valor por Defecto / Reglas': 'Obligatorio solo si Usar Dirección Titular = NO.',
+            },
+            {
+              Columna: 'Número de Medidor',
+              'Obligatoria / Opcional': 'Opcional',
+              'Valores Permitidos': 'Vacío o código de medidor (min 3 caracteres)',
+              'Valor por Defecto / Reglas': 'Vacío = suministro sin medidor asignado.',
+            },
+            {
+              Columna: 'Marca',
+              'Obligatoria / Opcional': 'Condicional',
+              'Valores Permitidos': 'HEXING, ACTARIS, etc.',
+              'Valor por Defecto / Reglas': 'Requerido solo si se ingresa Número de Medidor (por defecto HEXING).',
+            },
+            {
+              Columna: 'Lectura Inicial',
+              'Obligatoria / Opcional': 'Condicional',
+              'Valores Permitidos': 'Número >= 0',
+              'Valor por Defecto / Reglas': 'Por defecto 0 si hay medidor. Vacío si no hay medidor.',
+            },
+            {
+              Columna: 'Lectura Máxima',
+              'Obligatoria / Opcional': 'Opcional',
+              'Valores Permitidos': 'Número entero mayor a lectura inicial o vacío',
+              'Valor por Defecto / Reglas': 'Vacío = sin reinicio (medidor continuo). Solo si reinicia a cero.',
+            },
+          ],
         },
       ],
-      'Plantilla_Clientes',
       'Plantilla_Importacion_Clientes_PACCHA.xlsx'
     );
   };
@@ -1127,9 +1346,10 @@ export function ClientsExcelImportModal({
     exportRowsToExcel(
       invalidRows.map((r) => ({
         Fila: r.rowNumber,
-        Titular: r.identifier,
-        Suministro: r.supply,
-        Error: r.error || 'Error de validación',
+        Columna: r.column || 'General',
+        Motivo: r.error || 'Error de validación',
+        Titular: r.identifier || '—',
+        Suministro: r.supply || '—',
       })),
       'Errores_Importacion',
       'Reporte_Errores_Importacion_Clientes.xlsx'
@@ -1268,10 +1488,15 @@ export function ClientsExcelImportModal({
                     </div>
                     <div className="max-h-48 overflow-y-auto divide-y divide-slate-800 text-xs">
                       {invalidRows.slice(0, 50).map((err) => (
-                        <div key={err.rowNumber} className="px-4 py-2 flex items-start gap-3">
+                        <div key={err.rowNumber} className="px-4 py-2 flex items-start gap-2.5">
                           <span className="font-mono text-slate-400 shrink-0">
                             Fila {err.rowNumber}
                           </span>
+                          {err.column && (
+                            <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20 shrink-0">
+                              {err.column}
+                            </span>
+                          )}
                           <span className="font-mono text-blue-400 shrink-0">
                             {err.supply || '—'}
                           </span>

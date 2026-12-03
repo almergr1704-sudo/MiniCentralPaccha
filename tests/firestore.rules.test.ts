@@ -508,4 +508,29 @@ describe('Firestore Security Rules — MiniHydro PACCHA', () => {
       )
     );
   });
+
+  it('7. Permite apellidoPaterno y apellidoMaterno en clients (<= 60 car.) y rechaza si superan 60 car.', async () => {
+    const adminDb = testEnv.authenticatedContext('uid_admin', { role: 'ADMIN' }).firestore();
+
+    // Cliente con apellidoPaterno y apellidoMaterno válidos
+    await assertSucceeds(
+      adminDb.collection('clients').doc('client_sep_surnames').set(
+        makeBaseClient({
+          apellidoPaterno: 'Perez',
+          apellidoMaterno: 'Quispe',
+          apellidos: 'Perez Quispe',
+        })
+      )
+    );
+
+    // Cliente con apellidoPaterno > 60 caracteres debe fallar
+    await assertFails(
+      adminDb.collection('clients').doc('client_long_surname').set(
+        makeBaseClient({
+          apellidoPaterno: 'A'.repeat(61),
+          apellidoMaterno: 'Quispe',
+        })
+      )
+    );
+  });
 });

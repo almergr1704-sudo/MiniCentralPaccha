@@ -60,6 +60,28 @@ export async function exportMultiSheetExcel(
       return out;
     });
     const worksheet = XLSX.utils.json_to_sheet(sanitizedRows.length > 0 ? sanitizedRows : [{}]);
+    if (worksheet['!ref']) {
+      const range = XLSX.utils.decode_range(worksheet['!ref']);
+      const headers: string[] = [];
+      for (let c = range.s.c; c <= range.e.c; ++c) {
+        const cell = worksheet[XLSX.utils.encode_cell({ r: range.s.r, c })];
+        headers[c] = cell ? String(cell.v).toUpperCase() : '';
+      }
+      for (let r = range.s.r + 1; r <= range.e.r; ++r) {
+        for (let c = range.s.c; c <= range.e.c; ++c) {
+          const h = headers[c];
+          if (h && (h.includes('DNI') || h.includes('RUC') || h.includes('TELEF') || h.includes('CELULAR'))) {
+            const cellAddr = XLSX.utils.encode_cell({ r, c });
+            const cell = worksheet[cellAddr];
+            if (cell && cell.v !== undefined && cell.v !== null) {
+              cell.t = 's';
+              cell.z = '@';
+              cell.v = String(cell.v);
+            }
+          }
+        }
+      }
+    }
     XLSX.utils.book_append_sheet(workbook, worksheet, sheet.name.slice(0, 31));
   }
   XLSX.writeFile(workbook, filename.endsWith('.xlsx') ? filename : `${filename}.xlsx`);

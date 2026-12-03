@@ -15,11 +15,12 @@ import {
   Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { getLimaDateString, getLimaIsoTimestamp, getLimaMonthString } from '../lib/timezone';
+import { getLimaDateString, getLimaIsoTimestamp, getLimaMonthString, getLimaYear } from '../lib/timezone';
 import { normalizarNombreApellido } from '../lib/utils';
 import {
   ClientInput,
   ClientSchema,
+  CounterSchema,
   MedidorInput,
   MedidorSchema,
   SUPPLY_CODE_REGEX,
@@ -30,7 +31,7 @@ import {
   TransactionSchema,
   UserRole,
 } from '../schemas';
-import { allocateCounterInTransaction } from './counterService';
+import { allocateCounterInTransaction, formatCounterCode, getCounterDocId } from './counterService';
 import {
   getLatestAuditHash,
   prepareAuditLogPayload,
@@ -376,10 +377,18 @@ export async function executeNewSaleTransaction(
     input.tipoPersona === 'PERSONA'
       ? normalizarNombreApellido(input.nombres)
       : undefined;
+  const preparedApellidoPaterno =
+    input.tipoPersona === 'PERSONA'
+      ? normalizarNombreApellido(input.apellidoPaterno)
+      : undefined;
+  const preparedApellidoMaterno =
+    input.tipoPersona === 'PERSONA'
+      ? normalizarNombreApellido(input.apellidoMaterno)
+      : undefined;
   const preparedApellidos =
     input.tipoPersona === 'PERSONA'
       ? normalizarNombreApellido(
-          `${input.apellidoPaterno || ''} ${input.apellidoMaterno || ''}`
+          `${preparedApellidoPaterno || ''} ${preparedApellidoMaterno || ''}`
         )
       : undefined;
   const preparedRazonSocial =
@@ -455,7 +464,12 @@ export async function executeNewSaleTransaction(
         const parsedClient = ClientSchema.parse({
           tipoPersona: input.tipoPersona,
           ...(input.tipoPersona === 'PERSONA'
-            ? { nombres: preparedNombres, apellidos: preparedApellidos }
+            ? {
+                nombres: preparedNombres,
+                apellidoPaterno: preparedApellidoPaterno,
+                apellidoMaterno: preparedApellidoMaterno,
+                apellidos: preparedApellidos,
+              }
             : { razonSocial: preparedRazonSocial }),
           dniRuc: cleanDni,
           telefono: input.telefono.trim(),
@@ -1195,6 +1209,8 @@ export interface ParsedImportClientRow {
   rowNumber: number;
   tipoPersona: 'PERSONA' | 'EMPRESA';
   nombres?: string;
+  apellidoPaterno?: string;
+  apellidoMaterno?: string;
   apellidos?: string;
   razonSocial?: string;
   dniRuc: string;
@@ -1202,21 +1218,29 @@ export interface ParsedImportClientRow {
   correo: string;
   tipo: 'SOCIO' | 'USUARIO';
   estado: 'ACTIVO' | 'INACTIVO' | 'CORTADO';
+  consentimientoDatos: boolean;
+  autoSupplyCode: boolean;
   codigoSuministro: string;
   faseSuministro: 'MONOFASICO' | 'TRIFASICO';
-  medidorNumero?: string | null;
-  medidorMarca?: string | null;
-  lecturaInicial: number;
-  lecturaMaxima: number | null;
+  usarDireccionTitular: boolean;
   tipoVia: string;
   nombreVia: string;
   numeroDireccion: string;
   sector: string;
   referenciaDireccion: string;
+  tipoViaSuministro?: string;
+  nombreViaSuministro?: string;
+  numeroDireccionSuministro?: string;
+  sectorSuministro?: string;
+  medidorNumero?: string | null;
+  medidorMarca?: string | null;
+  lecturaInicial: number;
+  lecturaMaxima: number | null;
 }
 
 export interface ClientImportRowValidation {
   rowNumber: number;
+  column?: string;
   identifier: string;
   supply: string;
   valid: boolean;
@@ -1249,6 +1273,23 @@ export function validateClientImportRows(params: {
       v,
     ] as const);
 
+    const normalizedKeys = Object.keys(raw).map(normalizeImportHeader);
+    const hasLegacyApellidos = normalizedKeys.includes('apellidos');
+    const hasPaterno = normalizedKeys.some((k) => k.includes('paterno'));
+    const hasMaterno = normalizedKeys.some((k) => k.includes('materno'));
+
+    // If file has only legacy 'apellidos' and lacks Apellido Paterno/Materno
+    if (hasLegacyApellidos && (!hasPaterno || !hasMaterno)) {
+      return {
+        rowNumber,
+        column: 'Apellido Paterno / Apellido Materno',
+        identifier: String(raw['DNI/RUC'] || raw['dniRuc'] || raw['DNI'] || `Fila ${rowNumber}`),
+        supply: String(raw['Código de Suministro'] || raw['codigoSuministro'] || '—'),
+        valid: false,
+        error: 'Use la plantilla nueva: Apellido Paterno y Apellido Materno en columnas separadas.',
+      };
+    }
+
     const getCol = (...names: string[]): string => {
       for (const n of names) {
         const target = normalizeImportHeader(n);
@@ -1260,89 +1301,380 @@ export function validateClientImportRows(params: {
       return '';
     };
 
-    const tipoPersonaRaw = (getCol('tipoPersona', 'tipo_persona') || 'PERSONA').toUpperCase();
-    const tipoPersona = tipoPersonaRaw === 'EMPRESA' ? 'EMPRESA' : 'PERSONA';
-    const nombres = normalizarNombreApellido(getCol('nombres'));
-    const apellidos = normalizarNombreApellido(getCol('apellidos'));
-    const razonSocial = getCol('razonSocial', 'razon_social').toUpperCase();
-    const dniRuc = getCol('dniRuc', 'dni', 'ruc');
-    const telefono = getCol('telefono', 'celular') || '999999999';
-    const correo = getCol('correo', 'email');
-    const tipo = (getCol('tipo', 'categoria') || 'USUARIO').toUpperCase() === 'SOCIO' ? 'SOCIO' : 'USUARIO';
-    const estadoRaw = (getCol('estado') || 'ACTIVO').toUpperCase();
-    const estado = (['ACTIVO', 'INACTIVO', 'CORTADO'].includes(estadoRaw) ? estadoRaw : 'ACTIVO') as
-      | 'ACTIVO'
-      | 'INACTIVO'
-      | 'CORTADO';
-    const codigoSuministro = getCol('codigoSuministro', 'suministro', 'codigo').toUpperCase();
-    const faseSuministro =
-      getCol('faseSuministro', 'fase').toUpperCase() === 'TRIFASICO' ? 'TRIFASICO' : 'MONOFASICO';
+    const tipoPersonaRaw = (
+      getCol('tipoPersona', 'tipo_persona', 'Tipo Persona (NATURAL/JURIDICA)', 'Tipo Persona', 'tipo') ||
+      'NATURAL'
+    ).toUpperCase();
+    const isJuridica = tipoPersonaRaw === 'JURIDICA' || tipoPersonaRaw === 'EMPRESA';
+    const tipoPersona: 'PERSONA' | 'EMPRESA' = isJuridica ? 'EMPRESA' : 'PERSONA';
+
+    const nombres = normalizarNombreApellido(getCol('nombres', 'Nombres'));
+    const apellidoPaterno = normalizarNombreApellido(
+      getCol('apellidoPaterno', 'paterno', 'Apellido Paterno', 'Primer Apellido')
+    );
+    const apellidoMaterno = normalizarNombreApellido(
+      getCol('apellidoMaterno', 'materno', 'Apellido Materno', 'Segundo Apellido')
+    );
+    const derivedApellidos =
+      tipoPersona === 'PERSONA'
+        ? normalizarNombreApellido(`${apellidoPaterno} ${apellidoMaterno}`)
+        : undefined;
+
+    const razonSocial = getCol('razonSocial', 'razon_social', 'Razón Social', 'Razon Social')
+      .trim()
+      .toUpperCase();
+
+    // Document extraction with leading zero padding
+    const rawDoc = getCol('dniRuc', 'dni', 'ruc', 'DNI/RUC', 'Documento', 'DNI', 'RUC');
+    const digitsDoc = rawDoc.replace(/\D/g, '');
+    let dniRuc = '';
+
+    if (tipoPersona === 'PERSONA') {
+      if (digitsDoc.length > 0 && digitsDoc.length <= 8) {
+        dniRuc = digitsDoc.padStart(8, '0');
+      } else {
+        dniRuc = digitsDoc;
+      }
+    } else {
+      dniRuc = digitsDoc;
+    }
+
+    const codigoSuministroRaw = getCol(
+      'codigoSuministro',
+      'suministro',
+      'Código de Suministro',
+      'Codigo de Suministro',
+      'codigo'
+    ).toUpperCase();
+    const autoSupplyCode = codigoSuministroRaw === '';
+    const codigoSuministro = codigoSuministroRaw;
+
+    const identifier =
+      tipoPersona === 'EMPRESA'
+        ? razonSocial || dniRuc
+        : `${nombres} ${derivedApellidos}`.trim() || dniRuc;
+
+    // 1. Validate DNI / RUC
+    if (tipoPersona === 'PERSONA') {
+      if (!/^\d{8}$/.test(dniRuc)) {
+        return {
+          rowNumber,
+          column: 'DNI/RUC',
+          identifier,
+          supply: codigoSuministro || '—',
+          valid: false,
+          error: `DNI inválido (${rawDoc || 'vacío'}). Debe tener 8 dígitos para Persona Natural.`,
+        };
+      }
+    } else {
+      if (!/^\d{11}$/.test(dniRuc)) {
+        return {
+          rowNumber,
+          column: 'DNI/RUC',
+          identifier,
+          supply: codigoSuministro || '—',
+          valid: false,
+          error: `RUC inválido (${rawDoc || 'vacío'}). Debe tener 11 dígitos para Persona Jurídica.`,
+        };
+      }
+    }
+
+    if (params.existingDnis.has(dniRuc) || seenDnis.has(dniRuc)) {
+      return {
+        rowNumber,
+        column: 'DNI/RUC',
+        identifier,
+        supply: codigoSuministro || '—',
+        valid: false,
+        error: `DNI/RUC duplicado (${dniRuc}).`,
+      };
+    }
+
+    // 2. Validate Names / Business Name
+    if (tipoPersona === 'PERSONA') {
+      if (nombres.length < 2) {
+        return {
+          rowNumber,
+          column: 'Nombres',
+          identifier,
+          supply: codigoSuministro || '—',
+          valid: false,
+          error: 'Nombres obligatorios para Persona Natural (mínimo 2 caracteres).',
+        };
+      }
+      if (apellidoPaterno.length < 2) {
+        return {
+          rowNumber,
+          column: 'Apellido Paterno',
+          identifier,
+          supply: codigoSuministro || '—',
+          valid: false,
+          error: 'Apellido Paterno obligatorio para Persona Natural (mínimo 2 caracteres).',
+        };
+      }
+      if (apellidoMaterno.length < 2) {
+        return {
+          rowNumber,
+          column: 'Apellido Materno',
+          identifier,
+          supply: codigoSuministro || '—',
+          valid: false,
+          error: 'Apellido Materno obligatorio para Persona Natural (mínimo 2 caracteres).',
+        };
+      }
+    } else {
+      if (razonSocial.length < 2) {
+        return {
+          rowNumber,
+          column: 'Razón Social',
+          identifier,
+          supply: codigoSuministro || '—',
+          valid: false,
+          error: 'Razón Social obligatoria para Persona Jurídica (mínimo 2 caracteres).',
+        };
+      }
+    }
+
+    // 3. Validate Phone
+    const telefono = getCol('telefono', 'celular', 'Teléfono', 'Telefono');
+    if (telefono.length < 6) {
+      return {
+        rowNumber,
+        column: 'Teléfono',
+        identifier,
+        supply: codigoSuministro || '—',
+        valid: false,
+        error: 'Teléfono obligatorio (mínimo 6 dígitos).',
+      };
+    }
+
+    // 4. Validate Email (optional)
+    const correo = getCol('correo', 'email', 'Correo', 'Correo Electrónico');
+    if (correo && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(correo)) {
+      return {
+        rowNumber,
+        column: 'Correo',
+        identifier,
+        supply: codigoSuministro || '—',
+        valid: false,
+        error: `Correo electrónico inválido (${correo}).`,
+      };
+    }
+
+    // 5. Titular Address (nombreVia and sector mandatory)
+    const tipoVia = getCol('tipoVia', 'tipo_via', 'Tipo Vía', 'Tipo Via') || 'Jr.';
+    const nombreVia = getCol('nombreVia', 'nombre_via', 'Nombre de Vía', 'Nombre de Via', 'via', 'calle');
+    const numeroDireccion =
+      getCol('numeroDireccion', 'numero', 'Número/Mz', 'Numero/Mz', 'Numero', 'Mz') || 'S/N';
+    const sector = getCol('sector', 'Sector', 'zona');
+    const referenciaDireccion = getCol('referenciaDireccion', 'referencia', 'Referencia');
+
+    if (!nombreVia) {
+      return {
+        rowNumber,
+        column: 'Nombre de Vía',
+        identifier,
+        supply: codigoSuministro || '—',
+        valid: false,
+        error: 'Nombre de vía obligatorio para la dirección del titular.',
+      };
+    }
+    if (!sector) {
+      return {
+        rowNumber,
+        column: 'Sector',
+        identifier,
+        supply: codigoSuministro || '—',
+        valid: false,
+        error: 'Sector obligatorio para la dirección del titular.',
+      };
+    }
+
+    // 6. Consentimiento Datos (SI/NO, default NO)
+    const consentRaw = getCol(
+      'consentimientoDatos',
+      'consentimiento',
+      'Consentimiento Datos (SI/NO)',
+      'Consentimiento Datos',
+      'Consentimiento'
+    ).toUpperCase();
+    const consentimientoDatos = ['SI', 'S', 'TRUE', '1', 'YES'].includes(consentRaw);
+
+    // 7. Supply Code (optional / auto)
+    if (!autoSupplyCode) {
+      if (!SUPPLY_CODE_REGEX.test(codigoSuministro)) {
+        return {
+          rowNumber,
+          column: 'Código de Suministro',
+          identifier,
+          supply: codigoSuministro,
+          valid: false,
+          error: `Código de suministro inválido (${codigoSuministro}). Debe tener 3-32 caracteres (letras, números o guiones).`,
+        };
+      }
+      if (params.existingSupplies.has(codigoSuministro) || seenSupplies.has(codigoSuministro)) {
+        return {
+          rowNumber,
+          column: 'Código de Suministro',
+          identifier,
+          supply: codigoSuministro,
+          valid: false,
+          error: `Código de suministro duplicado (${codigoSuministro}).`,
+        };
+      }
+    }
+
+    // 8. Supply Category and Phase
+    const tipoRaw = (
+      getCol('tipo', 'categoria', 'Condición (SOCIO/USUARIO)', 'Condicion (SOCIO/USUARIO)', 'Condicion', 'Condición') ||
+      'USUARIO'
+    ).toUpperCase();
+    const tipo: 'SOCIO' | 'USUARIO' = tipoRaw === 'SOCIO' ? 'SOCIO' : 'USUARIO';
+
+    const faseRaw = (
+      getCol('faseSuministro', 'fase', 'Fase (MONOFASICO/TRIFASICO)', 'Fase') || 'MONOFASICO'
+    ).toUpperCase();
+    const faseSuministro: 'MONOFASICO' | 'TRIFASICO' =
+      faseRaw === 'TRIFASICO' ? 'TRIFASICO' : 'MONOFASICO';
+
+    // 9. Supply Address
+    const usarDirTitularRaw = getCol(
+      'usarDireccionTitular',
+      'Usar Dirección del Titular (SI/NO)',
+      'Usar Direccion del Titular (SI/NO)',
+      'Usar Direccion Titular',
+      'Usar Dirección Titular'
+    ).toUpperCase();
+    const usarDireccionTitular = !['NO', 'N', 'FALSE', '0'].includes(usarDirTitularRaw);
+
+    let tipoViaSuministro = '';
+    let nombreViaSuministro = '';
+    let numeroDireccionSuministro = '';
+    let sectorSuministro = '';
+
+    if (!usarDireccionTitular) {
+      tipoViaSuministro =
+        getCol('tipoViaSuministro', 'Tipo Vía Suministro', 'Tipo Via Suministro') || 'Jr.';
+      nombreViaSuministro = getCol(
+        'nombreViaSuministro',
+        'Nombre de Vía Suministro',
+        'Nombre de Via Suministro'
+      );
+      numeroDireccionSuministro =
+        getCol('numeroDireccionSuministro', 'Número/Mz Suministro', 'Numero/Mz Suministro') || 'S/N';
+      sectorSuministro = getCol('sectorSuministro', 'Sector Suministro');
+
+      if (!nombreViaSuministro) {
+        return {
+          rowNumber,
+          column: 'Nombre de Vía Suministro',
+          identifier,
+          supply: codigoSuministro || '—',
+          valid: false,
+          error: 'Nombre de vía de suministro obligatorio cuando no se usa la dirección del titular.',
+        };
+      }
+      if (!sectorSuministro) {
+        return {
+          rowNumber,
+          column: 'Sector Suministro',
+          identifier,
+          supply: codigoSuministro || '—',
+          valid: false,
+          error: 'Sector de suministro obligatorio cuando no se usa la dirección del titular.',
+        };
+      }
+    }
+
+    // 10. Meter details (optional)
     const medidorNumeroRaw = getCol(
       'medidorNumero',
       'medidor',
       'numeroMedidor',
       'Número de Medidor',
+      'Numero de Medidor',
       'N° Medidor',
       'Nro Medidor'
     ).toUpperCase();
     const hasMeter = medidorNumeroRaw.length > 0;
     const medidorNumero = hasMeter ? medidorNumeroRaw : null;
-    const medidorMarca = hasMeter
-      ? getCol('medidorMarca', 'marcaMedidor', 'Marca Medidor', 'marca') || 'GENÉRICO'
-      : null;
-    const lecturaInicialRaw = getCol('lecturaInicial', 'lectura_inicial', 'Lectura Inicial');
-    const lecturaInicial = hasMeter
-      ? lecturaInicialRaw === ''
-        ? 0
-        : Number(lecturaInicialRaw)
-      : 0;
-    const lecturaMaximaRaw = getCol('lecturaMaxima', 'lectura_maxima', 'Lectura Máxima');
-    const lecturaMaxima =
-      hasMeter && lecturaMaximaRaw !== '' ? Number(lecturaMaximaRaw) : null;
-    const tipoVia = getCol('tipoVia', 'tipo_via') || 'Jr.';
-    const nombreVia = getCol('nombreVia', 'nombre_via', 'direccion') || 'Principal';
-    const numeroDireccion = getCol('numeroDireccion', 'numero') || 'S/N';
-    const sector = getCol('sector', 'zona') || 'Paccha Centro';
-    const referenciaDireccion = getCol('referenciaDireccion', 'referencia');
+    let medidorMarca: string | null = null;
+    let lecturaInicial = 0;
+    let lecturaMaxima: number | null = null;
 
-    const identifier = tipoPersona === 'EMPRESA' ? razonSocial || dniRuc : `${nombres} ${apellidos}`.trim() || dniRuc;
-
-    // Validate required fields & uniqueness
-    if (!/^(\d{8}|\d{11})$/.test(dniRuc)) {
-      return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: `DNI/RUC inválido (${dniRuc || 'vacío'}).` };
-    }
-    if (params.existingDnis.has(dniRuc) || seenDnis.has(dniRuc)) {
-      return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: `DNI/RUC duplicado (${dniRuc}).` };
-    }
-    if (!SUPPLY_CODE_REGEX.test(codigoSuministro)) {
-      return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: `Código de suministro inválido (${codigoSuministro || 'vacío'}).` };
-    }
-    if (params.existingSupplies.has(codigoSuministro) || seenSupplies.has(codigoSuministro)) {
-      return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: `Código de suministro duplicado (${codigoSuministro}).` };
-    }
     if (hasMeter && medidorNumero) {
       if (medidorNumero.length < 3 || medidorNumero.length > 40) {
-        return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: `Número de medidor inválido (${medidorNumero}). Debe tener entre 3 y 40 caracteres.` };
+        return {
+          rowNumber,
+          column: 'Número de Medidor',
+          identifier,
+          supply: codigoSuministro || '—',
+          valid: false,
+          error: `Número de medidor inválido (${medidorNumero}). Debe tener entre 3 y 40 caracteres.`,
+        };
       }
       if (params.existingMeters.has(medidorNumero) || seenMeters.has(medidorNumero)) {
-        return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: `Número de medidor duplicado (${medidorNumero}).` };
+        return {
+          rowNumber,
+          column: 'Número de Medidor',
+          identifier,
+          supply: codigoSuministro || '—',
+          valid: false,
+          error: `Número de medidor duplicado (${medidorNumero}).`,
+        };
       }
+      medidorMarca =
+        getCol('medidorMarca', 'marcaMedidor', 'Marca Medidor', 'Marca', 'marca') || 'HEXING';
+
+      const lecturaInicialRaw = getCol('lecturaInicial', 'lectura_inicial', 'Lectura Inicial');
+      lecturaInicial = lecturaInicialRaw === '' ? 0 : Number(lecturaInicialRaw);
       if (Number.isNaN(lecturaInicial) || lecturaInicial < 0) {
-        return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: 'Lectura inicial (>= 0) inválida.' };
+        return {
+          rowNumber,
+          column: 'Lectura Inicial',
+          identifier,
+          supply: codigoSuministro || '—',
+          valid: false,
+          error: 'Lectura inicial (>= 0) inválida.',
+        };
       }
-      if (lecturaMaxima !== null && (Number.isNaN(lecturaMaxima) || lecturaMaxima <= 0)) {
-        return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: 'Lectura máxima (> 0) inválida.' };
+
+      const lecturaMaximaRaw = getCol(
+        'lecturaMaxima',
+        'lectura_maxima',
+        'Lectura Máxima',
+        'Lectura Maxima'
+      );
+      if (lecturaMaximaRaw !== '') {
+        const numMax = Number(lecturaMaximaRaw);
+        if (Number.isNaN(numMax) || numMax <= 0) {
+          return {
+            rowNumber,
+            column: 'Lectura Máxima',
+            identifier,
+            supply: codigoSuministro || '—',
+            valid: false,
+            error: 'Lectura máxima (> 0) inválida.',
+          };
+        }
+        if (numMax <= lecturaInicial) {
+          return {
+            rowNumber,
+            column: 'Lectura Máxima',
+            identifier,
+            supply: codigoSuministro || '—',
+            valid: false,
+            error: 'La lectura máxima debe ser mayor que la lectura inicial.',
+          };
+        }
+        lecturaMaxima = numMax;
       }
-    }
-    if (tipoPersona === 'PERSONA' && (nombres.length < 2 || apellidos.length < 2)) {
-      return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: 'Nombres y apellidos obligatorios para Persona Natural.' };
-    }
-    if (tipoPersona === 'EMPRESA' && razonSocial.length < 2) {
-      return { rowNumber, identifier, supply: codigoSuministro, valid: false, error: 'Razón social obligatoria para Persona Jurídica.' };
     }
 
     seenDnis.add(dniRuc);
-    seenSupplies.add(codigoSuministro);
+    if (!autoSupplyCode) {
+      seenSupplies.add(codigoSuministro);
+    }
     if (hasMeter && medidorNumero) {
       seenMeters.add(medidorNumero);
     }
@@ -1350,30 +1682,39 @@ export function validateClientImportRows(params: {
     return {
       rowNumber,
       identifier,
-      supply: codigoSuministro,
+      supply: autoSupplyCode ? '(Autogenerado)' : codigoSuministro,
       valid: true,
       parsed: {
         rowNumber,
         tipoPersona,
-        nombres,
-        apellidos,
-        razonSocial,
+        nombres: tipoPersona === 'PERSONA' ? nombres : undefined,
+        apellidoPaterno: tipoPersona === 'PERSONA' ? apellidoPaterno : undefined,
+        apellidoMaterno: tipoPersona === 'PERSONA' ? apellidoMaterno : undefined,
+        apellidos: derivedApellidos,
+        razonSocial: tipoPersona === 'EMPRESA' ? razonSocial : undefined,
         dniRuc,
         telefono,
         correo,
         tipo,
-        estado,
+        estado: 'ACTIVO',
+        consentimientoDatos,
+        autoSupplyCode,
         codigoSuministro,
         faseSuministro,
-        medidorNumero,
-        medidorMarca,
-        lecturaInicial,
-        lecturaMaxima,
+        usarDireccionTitular,
         tipoVia,
         nombreVia,
         numeroDireccion,
         sector,
         referenciaDireccion,
+        tipoViaSuministro,
+        nombreViaSuministro,
+        numeroDireccionSuministro,
+        sectorSuministro,
+        medidorNumero,
+        medidorMarca,
+        lecturaInicial,
+        lecturaMaxima,
       },
     };
   });
@@ -1384,133 +1725,201 @@ export async function commitClientsExcelImport(
   actor: ActorInfo
 ): Promise<{
   successCount: number;
-  failedRows: { row: number; identifier: string; supply: string; message: string }[];
+  failedRows: { row: number; column?: string; identifier: string; supply: string; message: string }[];
 }> {
   const nowLima = getLimaIsoTimestamp();
   const todayLima = getLimaDateString();
   const prevHash = await getLatestAuditHash();
-  const failedRows: { row: number; identifier: string; supply: string; message: string }[] = [];
+  const failedRows: { row: number; column?: string; identifier: string; supply: string; message: string }[] = [];
   let successCount = 0;
 
-  // Up to 4 docs per row (client, optional medidor, supply, titular) => 90 rows <= 360 writes (< 500 Firestore batch cap)
-  const CHUNK_SIZE = 90;
+  // Maximum 40 rows per transaction to stay well within 500 writes limit
+  const CHUNK_SIZE = 40;
 
   for (let i = 0; i < validRows.length; i += CHUNK_SIZE) {
     const chunk = validRows.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-
-    for (const row of chunk) {
-      const hasMeter = Boolean(row.medidorNumero && row.medidorNumero.trim().length >= 3);
-      const clientRef = doc(collection(db, 'clients'));
-      const meterRef = hasMeter ? doc(collection(db, 'medidores')) : null;
-      const supplyRef = doc(db, 'suppliesInfo', row.codigoSuministro);
-      const titularRef = doc(collection(db, 'suppliesInfo', row.codigoSuministro, 'titulares'));
-
-      const direccion = {
-        tipoVia: row.tipoVia,
-        nombreVia: row.nombreVia,
-        numeroDireccion: row.numeroDireccion,
-        sector: row.sector,
-        referenciaDireccion: row.referenciaDireccion,
-      };
-
-      const clientPayload = ClientSchema.parse({
-        tipoPersona: row.tipoPersona,
-        ...(row.tipoPersona === 'PERSONA'
-          ? { nombres: row.nombres, apellidos: row.apellidos }
-          : { razonSocial: row.razonSocial }),
-        dniRuc: row.dniRuc,
-        telefono: row.telefono,
-        correo: row.correo,
-        direccion,
-        tipo: row.tipo,
-        estado: row.estado,
-        consentimientoDatos: true,
-        fechaRegistro: nowLima,
-        createdByUid: actor.uid,
-      });
-
-      if (hasMeter && meterRef && row.medidorNumero) {
-        const meterPayload = MedidorSchema.parse({
-          numero: row.medidorNumero,
-          marca: row.medidorMarca || 'GENÉRICO',
-          fase: row.faseSuministro,
-          fechaInstalacion: todayLima,
-          estado: row.estado === 'INACTIVO' ? 'INACTIVO' : 'ACTIVO',
-          lecturaInicial: row.lecturaInicial,
-          lecturaMaxima: row.lecturaMaxima ?? null,
-          codigoSuministroActual: row.codigoSuministro,
-          historialCambios: [],
-          createdByUid: actor.uid,
-        });
-        batch.set(meterRef, meterPayload);
-      }
-
-      const supplyPayload = SupplyInfoSchema.parse({
-        codigoSuministro: row.codigoSuministro,
-        titularActualId: clientRef.id,
-        faseSuministro: row.faseSuministro,
-        isSocio: row.tipo === 'SOCIO',
-        ...(row.tipo === 'SOCIO' ? { fechaSocio: todayLima } : {}),
-        direccionPropia: direccion,
-        medidorActualId: hasMeter && meterRef ? meterRef.id : null,
-        estado: row.estado,
-        fechaCreacion: nowLima,
-        actualizadoEn: nowLima,
-        createdByUid: actor.uid,
-      });
-
-      const titularPayload = SupplyTitularHistorySchema.parse({
-        clientId: clientRef.id,
-        nombreTitular:
-          row.tipoPersona === 'EMPRESA'
-            ? row.razonSocial || 'Empresa'
-            : `${row.nombres || ''} ${row.apellidos || ''}`.trim(),
-        dniRuc: row.dniRuc,
-        fechaInicio: nowLima,
-        fechaFin: null,
-        motivoCambio: 'Importación Masiva Excel',
-        registradoPorUid: actor.uid,
-      });
-
-      batch.set(clientRef, clientPayload);
-      batch.set(supplyRef, supplyPayload);
-      batch.set(titularRef, titularPayload);
-    }
-
-    if (i === 0 && chunk.length > 0) {
-      const auditPayload = await prepareAuditLogPayload(
-        {
-          uid: actor.uid,
-          rol: actor.role,
-          usuarioEmail: actor.email,
-          accion: 'CREAR',
-          modulo: 'CLIENTES',
-          documentoAfectado: `suppliesInfo/${chunk[0].codigoSuministro}`,
-          valoresAntes: null,
-          valoresDespues: {
-            importacionMasiva: true,
-            totalImportados: validRows.length,
-          },
-        },
-        prevHash
-      );
-      writePreparedAuditInBatch(batch, auditPayload);
-    }
+    const anio = getLimaYear();
+    const counterId = getCounterDocId('S', anio);
 
     try {
-      await batch.commit();
+      await runTransaction(db, async (tx) => {
+        // STEP 1: ALL READS FIRST
+        const autoRows = chunk.filter((r) => r.autoSupplyCode);
+        let currentCount = 0;
+        let counterSnapExists = false;
+        let counterRef: ReturnType<typeof doc> | null = null;
+
+        if (autoRows.length > 0) {
+          counterRef = doc(db, 'counters', counterId);
+          const snap = await tx.get(counterRef);
+          counterSnapExists = snap.exists();
+          currentCount = counterSnapExists ? Number(snap.data()?.currentCount ?? 0) : 0;
+        }
+
+        // STEP 2: ALL WRITES
+        if (autoRows.length > 0 && counterRef) {
+          const newCount = currentCount + autoRows.length;
+          const counterPayload = CounterSchema.parse({
+            tipo: 'S',
+            anio,
+            currentCount: newCount,
+            actualizadoEn: nowLima,
+          });
+          if (counterSnapExists) {
+            tx.update(counterRef, {
+              currentCount: counterPayload.currentCount,
+              actualizadoEn: counterPayload.actualizadoEn,
+            });
+          } else {
+            tx.set(counterRef, counterPayload);
+          }
+        }
+
+        let allocIndex = 0;
+        for (const row of chunk) {
+          const assignedSupplyCode = row.autoSupplyCode
+            ? formatCounterCode('S', currentCount + (++allocIndex), { anio })
+            : row.codigoSuministro;
+
+          const hasMeter = Boolean(row.medidorNumero && row.medidorNumero.trim().length >= 3);
+          const clientRef = doc(collection(db, 'clients'));
+          const meterRef = hasMeter ? doc(collection(db, 'medidores')) : null;
+          const supplyRef = doc(db, 'suppliesInfo', assignedSupplyCode);
+          const titularRef = doc(collection(db, 'suppliesInfo', assignedSupplyCode, 'titulares'));
+
+          const direccionCliente = {
+            tipoVia: row.tipoVia,
+            nombreVia: row.nombreVia,
+            numeroDireccion: row.numeroDireccion,
+            sector: row.sector,
+            referenciaDireccion: row.referenciaDireccion || '',
+          };
+
+          const direccionSuministro = row.usarDireccionTitular
+            ? direccionCliente
+            : {
+                tipoVia: row.tipoViaSuministro || 'Jr.',
+                nombreVia: row.nombreViaSuministro || row.nombreVia,
+                numeroDireccion: row.numeroDireccionSuministro || 'S/N',
+                sector: row.sectorSuministro || row.sector,
+                referenciaDireccion: row.referenciaDireccion || '',
+              };
+
+          const normPaterno = row.apellidoPaterno
+            ? normalizarNombreApellido(row.apellidoPaterno)
+            : undefined;
+          const normMaterno = row.apellidoMaterno
+            ? normalizarNombreApellido(row.apellidoMaterno)
+            : undefined;
+          const derivedApellidos =
+            row.tipoPersona === 'PERSONA'
+              ? normalizarNombreApellido(`${normPaterno || ''} ${normMaterno || ''}`)
+              : undefined;
+
+          const clientPayload = ClientSchema.parse({
+            tipoPersona: row.tipoPersona,
+            ...(row.tipoPersona === 'PERSONA'
+              ? {
+                  nombres: row.nombres ? normalizarNombreApellido(row.nombres) : '',
+                  apellidoPaterno: normPaterno,
+                  apellidoMaterno: normMaterno,
+                  apellidos: derivedApellidos,
+                }
+              : { razonSocial: row.razonSocial?.trim().toUpperCase() }),
+            dniRuc: row.dniRuc,
+            telefono: row.telefono,
+            correo: row.correo || '',
+            direccion: direccionCliente,
+            tipo: row.tipo,
+            estado: row.estado,
+            consentimientoDatos: row.consentimientoDatos,
+            consentimientoFecha: row.consentimientoDatos ? nowLima : undefined,
+            fechaRegistro: nowLima,
+            createdByUid: actor.uid,
+          });
+
+          if (hasMeter && meterRef && row.medidorNumero) {
+            const meterPayload = MedidorSchema.parse({
+              numero: row.medidorNumero,
+              marca: row.medidorMarca || 'HEXING',
+              fase: row.faseSuministro,
+              fechaInstalacion: todayLima,
+              estado: row.estado === 'INACTIVO' ? 'INACTIVO' : 'ACTIVO',
+              lecturaInicial: row.lecturaInicial,
+              lecturaMaxima: row.lecturaMaxima ?? null,
+              codigoSuministroActual: assignedSupplyCode,
+              historialCambios: [],
+              createdByUid: actor.uid,
+            });
+            tx.set(meterRef, meterPayload);
+          }
+
+          const supplyPayload = SupplyInfoSchema.parse({
+            codigoSuministro: assignedSupplyCode,
+            titularActualId: clientRef.id,
+            faseSuministro: row.faseSuministro,
+            isSocio: row.tipo === 'SOCIO',
+            ...(row.tipo === 'SOCIO' ? { fechaSocio: todayLima } : {}),
+            direccionPropia: direccionSuministro,
+            medidorActualId: hasMeter && meterRef ? meterRef.id : null,
+            estado: row.estado,
+            fechaCreacion: nowLima,
+            actualizadoEn: nowLima,
+            createdByUid: actor.uid,
+          });
+
+          const titularPayload = SupplyTitularHistorySchema.parse({
+            clientId: clientRef.id,
+            nombreTitular:
+              row.tipoPersona === 'EMPRESA'
+                ? row.razonSocial || 'Empresa'
+                : `${row.nombres || ''} ${derivedApellidos || ''}`.trim(),
+            dniRuc: row.dniRuc,
+            fechaInicio: nowLima,
+            fechaFin: null,
+            motivoCambio: 'Importación Masiva Excel',
+            registradoPorUid: actor.uid,
+          });
+
+          tx.set(clientRef, clientPayload);
+          tx.set(supplyRef, supplyPayload);
+          tx.set(titularRef, titularPayload);
+        }
+
+        if (i === 0 && chunk.length > 0) {
+          const auditPayload = await prepareAuditLogPayload(
+            {
+              uid: actor.uid,
+              rol: actor.role,
+              usuarioEmail: actor.email,
+              accion: 'CREAR',
+              modulo: 'CLIENTES',
+              documentoAfectado: `suppliesInfo/${chunk[0].codigoSuministro || 'IMPORT_MASIVO'}`,
+              valoresAntes: null,
+              valoresDespues: {
+                importacionMasiva: true,
+                totalImportados: validRows.length,
+              },
+            },
+            prevHash
+          );
+          writePreparedAuditInTransaction(tx, auditPayload);
+        }
+      });
+
       successCount += chunk.length;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Error al confirmar lote en Firestore (rollback aplicado).';
+      const msg =
+        err instanceof Error ? err.message : 'Error al confirmar lote en Firestore (rollback aplicado).';
       for (const row of chunk) {
         failedRows.push({
           row: row.rowNumber,
+          column: 'General',
           identifier:
             row.tipoPersona === 'EMPRESA'
               ? row.razonSocial || row.dniRuc
               : `${row.nombres || ''} ${row.apellidos || ''}`.trim(),
-          supply: row.codigoSuministro,
+          supply: row.codigoSuministro || '—',
           message: msg,
         });
       }

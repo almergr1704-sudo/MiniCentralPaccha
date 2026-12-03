@@ -73,12 +73,14 @@ service cloud.firestore {
     // -----------------------------------------------------------------------
     function isValidClient(data) {
       return data.keys().hasAll(['tipoPersona', 'dniRuc', 'telefono', 'direccion', 'tipo', 'estado', 'consentimientoDatos', 'fechaRegistro', 'createdByUid'])
-        && data.keys().hasOnly(['tipoPersona', 'nombres', 'apellidos', 'razonSocial', 'dniRuc', 'telefono', 'correo', 'direccion', 'tipo', 'estado', 'consentimientoDatos', 'consentimientoFecha', 'fechaRegistro', 'preCorteFechaNotificacion', 'preCorteFechaLimite', 'preCorteObservacion', 'preCorteNotificadoPorUid', 'createdByUid'])
+        && data.keys().hasOnly(['tipoPersona', 'nombres', 'apellidoPaterno', 'apellidoMaterno', 'apellidos', 'razonSocial', 'dniRuc', 'telefono', 'correo', 'direccion', 'tipo', 'estado', 'consentimientoDatos', 'consentimientoFecha', 'fechaRegistro', 'preCorteFechaNotificacion', 'preCorteFechaLimite', 'preCorteObservacion', 'preCorteNotificadoPorUid', 'createdByUid'])
         && data.tipoPersona in ['PERSONA', 'EMPRESA']
         && data.dniRuc is string && data.dniRuc.matches('^([0-9]{8}|[0-9]{11})$')
         && data.telefono is string && data.telefono.size() >= 6 && data.telefono.size() <= 20
         && (!('correo' in data) || (data.correo is string && data.correo.size() <= 120))
         && (!('nombres' in data) || (data.nombres is string && data.nombres.size() <= 100))
+        && (!('apellidoPaterno' in data) || (data.apellidoPaterno is string && data.apellidoPaterno.size() <= 60))
+        && (!('apellidoMaterno' in data) || (data.apellidoMaterno is string && data.apellidoMaterno.size() <= 60))
         && (!('apellidos' in data) || (data.apellidos is string && data.apellidos.size() <= 120))
         && (!('razonSocial' in data) || (data.razonSocial is string && data.razonSocial.size() <= 180))
         && isValidAddress(data.direccion)
@@ -842,14 +844,14 @@ service cloud.firestore {
       allow get: if hasRole(['ADMIN', 'TESORERO', 'OPERATOR', 'SECRETARIO']);
       allow list: if hasRole(['ADMIN', 'TESORERO']);
       allow create: if isValidCounter(incoming(), counterId) && (
-        (hasRole(['ADMIN', 'TESORERO', 'OPERATOR', 'SECRETARIO']) && incoming().currentCount == 1)
+        (hasRole(['ADMIN', 'TESORERO', 'OPERATOR', 'SECRETARIO']) && incoming().currentCount >= 1)
         || isAdmin()
       );
       allow update: if isValidCounter(incoming(), counterId)
         && incoming().tipo == existing().tipo
         && incoming().anio == existing().anio
         && (
-          (hasRole(['ADMIN', 'TESORERO', 'OPERATOR', 'SECRETARIO']) && incoming().currentCount == existing().currentCount + 1)
+          (hasRole(['ADMIN', 'TESORERO', 'OPERATOR', 'SECRETARIO']) && incoming().currentCount >= existing().currentCount + 1)
           || (isAdmin() && incoming().currentCount >= existing().currentCount)
         );
       allow delete: if false;

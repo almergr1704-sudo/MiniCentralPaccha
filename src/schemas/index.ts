@@ -115,6 +115,8 @@ export const ClientSchema = z
     id: z.string().regex(ID_REGEX).optional(),
     tipoPersona: PersonTypeEnum,
     nombres: z.string().trim().max(100).optional(),
+    apellidoPaterno: z.string().trim().max(60).optional(),
+    apellidoMaterno: z.string().trim().max(60).optional(),
     apellidos: z.string().trim().max(120).optional(),
     razonSocial: z.string().trim().max(180).optional(),
     dniRuc: z

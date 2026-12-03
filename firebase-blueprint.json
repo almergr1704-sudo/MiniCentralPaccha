@@ -7,6 +7,8 @@
       "properties": {
         "tipoPersona": { "type": "string", "enum": ["PERSONA", "EMPRESA"] },
         "nombres": { "type": "string", "maxLength": 100 },
+        "apellidoPaterno": { "type": "string", "maxLength": 60 },
+        "apellidoMaterno": { "type": "string", "maxLength": 60 },
         "apellidos": { "type": "string", "maxLength": 120 },
         "razonSocial": { "type": "string", "maxLength": 180 },
         "dniRuc": { "type": "string", "pattern": "^(\\d{8}|\\d{11})$" },

@@ -431,19 +431,51 @@ export default function Clientes() {
     }
   };
 
+  const getClientNamesParts = (client: ClientRecord) => {
+    if (client.tipoPersona === 'EMPRESA') {
+      return {
+        nombres: '',
+        apellidoPaterno: '',
+        apellidoMaterno: '',
+        razonSocial: client.razonSocial || '',
+      };
+    }
+    const nombres = client.nombres || '';
+    let paterno = client.apellidoPaterno || '';
+    let materno = client.apellidoMaterno || '';
+    if (!paterno && !materno && client.apellidos) {
+      const parts = client.apellidos.trim().split(/\s+/);
+      paterno = parts[0] || '';
+      materno = parts.slice(1).join(' ') || '';
+    }
+    return {
+      nombres,
+      apellidoPaterno: paterno,
+      apellidoMaterno: materno,
+      razonSocial: '',
+    };
+  };
+
   const handleExportExcel = () => {
-    const rowsToExport = (hasActiveFilters ? filteredRows : allRows).map((r) => ({
-      CodigoSuministro: r.supply?.codigoSuministro || 'Sin suministro',
-      Titular: getClientDisplayName(r.client),
-      TipoPersona: r.client.tipoPersona,
-      DNI_RUC: r.client.dniRuc,
-      Telefono: r.client.telefono,
-      Categoria: r.supply ? (r.supply.isSocio ? 'SOCIO' : 'USUARIO') : r.client.tipo,
-      Fase: r.supply?.faseSuministro || '—',
-      Medidor: r.meter?.numero || '—',
-      Estado: r.supply?.estado || r.client.estado,
-      Direccion: formatStructuredAddress(r.supply?.direccionPropia || r.client.direccion),
-    }));
+    const rowsToExport = (hasActiveFilters ? filteredRows : allRows).map((r) => {
+      const parts = getClientNamesParts(r.client);
+      return {
+        CodigoSuministro: r.supply?.codigoSuministro || 'Sin suministro',
+        TipoPersona: r.client.tipoPersona,
+        Nombres: parts.nombres,
+        ApellidoPaterno: parts.apellidoPaterno,
+        ApellidoMaterno: parts.apellidoMaterno,
+        RazonSocial: parts.razonSocial,
+        TitularCompleto: getClientDisplayName(r.client),
+        DNI_RUC: r.client.dniRuc,
+        Telefono: r.client.telefono,
+        Categoria: r.supply ? (r.supply.isSocio ? 'SOCIO' : 'USUARIO') : r.client.tipo,
+        Fase: r.supply?.faseSuministro || '—',
+        Medidor: r.meter?.numero || '—',
+        Estado: r.supply?.estado || r.client.estado,
+        Direccion: formatStructuredAddress(r.supply?.direccionPropia || r.client.direccion),
+      };
+    });
     exportRowsToExcel(rowsToExport, 'Clientes_Suministros', 'Padron_Clientes_PACCHA.xlsx');
     toast.success('Excel exportado con protección contra inyección de fórmulas.');
   };
@@ -453,16 +485,31 @@ export default function Clientes() {
     exportTableToPdf({
       title: 'Padrón de Clientes y Suministros',
       subtitle: `${source.length} registros`,
-      headers: ['Suministro', 'Titular', 'DNI/RUC', 'Categoría', 'Fase', 'Medidor', 'Estado'],
-      rows: source.map((r) => [
-        r.supply?.codigoSuministro || '—',
-        getClientDisplayName(r.client),
-        maskDocumentNumber(r.client.dniRuc),
-        r.supply ? (r.supply.isSocio ? 'SOCIO' : 'USUARIO') : r.client.tipo,
-        r.supply?.faseSuministro || '—',
-        r.meter?.numero || '—',
-        r.supply?.estado || r.client.estado,
-      ]),
+      headers: [
+        'Suministro',
+        'Nombres / Razón Social',
+        'Ap. Paterno',
+        'Ap. Materno',
+        'DNI/RUC',
+        'Categoría',
+        'Fase',
+        'Medidor',
+        'Estado',
+      ],
+      rows: source.map((r) => {
+        const parts = getClientNamesParts(r.client);
+        return [
+          r.supply?.codigoSuministro || '—',
+          r.client.tipoPersona === 'EMPRESA' ? parts.razonSocial : parts.nombres,
+          parts.apellidoPaterno || '—',
+          parts.apellidoMaterno || '—',
+          maskDocumentNumber(r.client.dniRuc),
+          r.supply ? (r.supply.isSocio ? 'SOCIO' : 'USUARIO') : r.client.tipo,
+          r.supply?.faseSuministro || '—',
+          r.meter?.numero || '—',
+          r.supply?.estado || r.client.estado,
+        ];
+      }),
       filename: 'Padron_Clientes_PACCHA.pdf',
       landscape: true,
     });
