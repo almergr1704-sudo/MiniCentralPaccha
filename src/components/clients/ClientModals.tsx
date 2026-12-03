@@ -1021,6 +1021,40 @@ export function SupplyHistoryModal({
   );
 }
 
+/** Columnas de la plantilla de importación, en el mismo orden del formulario de Nueva Venta. */
+const IMPORT_TEMPLATE_COLUMNS: ReadonlyArray<{
+  name: string;
+  requirement: 'Obligatorio' | 'Condicional' | 'Opcional';
+  note: string;
+}> = [
+  { name: 'Tipo Persona (NATURAL/JURIDICA)', requirement: 'Opcional', note: 'NATURAL o JURIDICA. Vacío = NATURAL' },
+  { name: 'Nombres', requirement: 'Condicional', note: 'Obligatorio si es NATURAL' },
+  { name: 'Apellido Paterno', requirement: 'Condicional', note: 'Obligatorio si es NATURAL' },
+  { name: 'Apellido Materno', requirement: 'Condicional', note: 'Obligatorio si es NATURAL' },
+  { name: 'Razón Social', requirement: 'Condicional', note: 'Obligatoria si es JURIDICA' },
+  { name: 'DNI/RUC', requirement: 'Obligatorio', note: 'DNI de 8 dígitos (NATURAL) o RUC de 11 (JURIDICA)' },
+  { name: 'Teléfono', requirement: 'Obligatorio', note: 'Mínimo 6 dígitos' },
+  { name: 'Correo', requirement: 'Opcional', note: 'Correo electrónico válido' },
+  { name: 'Tipo Vía', requirement: 'Opcional', note: 'Vacío = Jr.' },
+  { name: 'Nombre de Vía', requirement: 'Obligatorio', note: 'Calle, avenida o jirón' },
+  { name: 'Número/Mz', requirement: 'Opcional', note: 'Vacío = S/N' },
+  { name: 'Sector', requirement: 'Obligatorio', note: 'Sector o zona' },
+  { name: 'Referencia', requirement: 'Opcional', note: 'Referencia de la dirección' },
+  { name: 'Consentimiento Datos (SI/NO)', requirement: 'Opcional', note: 'Ley N° 29733. Vacío = NO' },
+  { name: 'Código de Suministro', requirement: 'Opcional', note: 'Vacío = correlativo automático' },
+  { name: 'Condición (SOCIO/USUARIO)', requirement: 'Opcional', note: 'Vacío = USUARIO' },
+  { name: 'Fase (MONOFASICO/TRIFASICO)', requirement: 'Opcional', note: 'Vacío = MONOFASICO' },
+  { name: 'Usar Dirección del Titular (SI/NO)', requirement: 'Opcional', note: 'Vacío = SI' },
+  { name: 'Tipo Vía Suministro', requirement: 'Condicional', note: 'Solo si Usar Dirección del Titular = NO' },
+  { name: 'Nombre de Vía Suministro', requirement: 'Condicional', note: 'Obligatorio si Usar Dirección del Titular = NO' },
+  { name: 'Número/Mz Suministro', requirement: 'Condicional', note: 'Solo si Usar Dirección del Titular = NO' },
+  { name: 'Sector Suministro', requirement: 'Condicional', note: 'Obligatorio si Usar Dirección del Titular = NO' },
+  { name: 'Número de Medidor', requirement: 'Opcional', note: 'Vacío = suministro sin medidor asignado' },
+  { name: 'Marca', requirement: 'Opcional', note: 'Solo con medidor. Vacío = HEXING' },
+  { name: 'Lectura Inicial', requirement: 'Opcional', note: 'Solo con medidor. Vacío = 0' },
+  { name: 'Lectura Máxima', requirement: 'Opcional', note: 'Solo si el medidor reinicia a cero. Vacío = sin límite' },
+];
+
 /**
  * 5. Excel Import Modal (<= 5 MB, <= 2000 rows, preview before save, downloadable report)
  */
@@ -1443,13 +1477,54 @@ export function ClientsExcelImportModal({
               </Button>
             </div>
 
-            <div className="p-3 rounded-lg bg-slate-900/70 border border-slate-800 text-xs text-slate-300">
-              <strong className="text-slate-100">Campos opcionales:</strong> El{' '}
-              <span className="font-mono text-blue-300">Número de Medidor</span> (acepta{' '}
-              <span className="font-mono">medidorNumero</span>, <span className="font-mono">Número de Medidor</span>,{' '}
-              <span className="font-mono">N° Medidor</span>, <span className="font-mono">Nro Medidor</span>) y la{' '}
-              <span className="font-mono text-blue-300">Lectura Máxima</span> son opcionales. Si no incluye medidor,
-              el suministro se registrará sin medidor asignado.
+            <div className="p-3 rounded-lg bg-slate-900/70 border border-slate-800 text-xs text-slate-300 space-y-2">
+              <p>
+                <strong className="text-slate-100">Formato del archivo:</strong> use la plantilla. Las columnas siguen el mismo
+                orden del formulario de Nueva Venta y los apellidos van en columnas separadas.
+              </p>
+              <details>
+                <summary className="cursor-pointer select-none text-blue-300 hover:text-blue-200">
+                  Ver las {IMPORT_TEMPLATE_COLUMNS.length} columnas de la plantilla
+                </summary>
+                <div className="mt-2 max-h-60 overflow-y-auto rounded border border-slate-800">
+                  <table className="w-full text-left">
+                    <thead className="sticky top-0 bg-slate-900 text-slate-400">
+                      <tr>
+                        <th className="px-2 py-1 font-medium">#</th>
+                        <th className="px-2 py-1 font-medium">Columna</th>
+                        <th className="px-2 py-1 font-medium">Requisito</th>
+                        <th className="px-2 py-1 font-medium">Valores / por defecto</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {IMPORT_TEMPLATE_COLUMNS.map((col, idx) => (
+                        <tr key={col.name} className="border-t border-slate-800">
+                          <td className="px-2 py-1 text-slate-500">{idx + 1}</td>
+                          <td className="px-2 py-1 font-mono text-slate-100">{col.name}</td>
+                          <td className="px-2 py-1">
+                            <span
+                              className={
+                                col.requirement === 'Obligatorio'
+                                  ? 'text-amber-300'
+                                  : col.requirement === 'Condicional'
+                                    ? 'text-blue-300'
+                                    : 'text-slate-400'
+                              }
+                            >
+                              {col.requirement}
+                            </span>
+                          </td>
+                          <td className="px-2 py-1 text-slate-400">{col.note}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+              <p className="text-slate-400">
+                Los archivos con el formato antiguo (una sola columna &quot;apellidos&quot;) se rechazan. Descargue la plantilla
+                nueva y copie sus datos en ella.
+              </p>
             </div>
 
             {validations.length > 0 && (
