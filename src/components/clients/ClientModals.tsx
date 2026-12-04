@@ -1061,6 +1061,72 @@ const IMPORT_TEMPLATE_COLUMNS: ReadonlyArray<{
 const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 const MAX_IMPORT_ROWS = 2000;
 
+function findBestSheetName(sheetNames: string[]): string {
+  if (!sheetNames || sheetNames.length === 0) return '';
+  // 1. Look for sheets named specifically like client/supply data
+  const dataMatch = sheetNames.find((s) =>
+    /cliente|padr[oó]n|padron|socio|usuario|titular|dato|suministro/i.test(s)
+  );
+  if (dataMatch) return dataMatch;
+
+  // 2. Look for sheets that do not sound like instructions/help
+  const nonHelp = sheetNames.find(
+    (s) => !/instrucc|gu[ií]a|guia|help|readme|leeme|manual|info/i.test(s)
+  );
+  if (nonHelp) return nonHelp;
+
+  return sheetNames[0];
+}
+
+function findHeaderRowRange(rawGrid: unknown[][]): number {
+  if (!rawGrid || rawGrid.length === 0) return 0;
+  const headerTokens = [
+    'dni',
+    'ruc',
+    'documento',
+    'nombre',
+    'paterno',
+    'materno',
+    'suministro',
+    'medidor',
+    'via',
+    'sector',
+    'persona',
+    'telefono',
+    'celular',
+    'socio',
+    'usuario',
+    'fase',
+    'razon',
+  ];
+  let bestIdx = 0;
+  let maxMatches = 0;
+
+  const maxScan = Math.min(rawGrid.length, 12);
+  for (let i = 0; i < maxScan; i++) {
+    const row = rawGrid[i];
+    if (!Array.isArray(row)) continue;
+    let matches = 0;
+    for (const cell of row) {
+      if (cell === null || cell === undefined) continue;
+      const norm = String(cell)
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '');
+      if (headerTokens.some((tok) => norm.includes(tok))) {
+        matches++;
+      }
+    }
+    if (matches > maxMatches) {
+      maxMatches = matches;
+      bestIdx = i;
+    }
+  }
+
+  return maxMatches >= 2 ? bestIdx : 0;
+}
+
 export function ClientsExcelImportModal({
   isOpen,
   onClose,
@@ -1080,6 +1146,9 @@ export function ClientsExcelImportModal({
   const [fileName, setFileName] = useState('');
   const [validations, setValidations] = useState<ClientImportRowValidation[]>([]);
   const [importing, setImporting] = useState(false);
+  const [availableSheets, setAvailableSheets] = useState<string[]>([]);
+  const [selectedSheet, setSelectedSheet] = useState<string>('');
+  const [workbookRef, setWorkbookRef] = useState<any>(null);
   const [summaryData, setSummaryData] = useState<{
     open: boolean;
     total: number;
@@ -1094,6 +1163,56 @@ export function ClientsExcelImportModal({
     .map((v) => v.parsed as ParsedImportClientRow);
   const invalidRows = validations.filter((v) => !v.valid);
 
+  const runValidationForSheet = async (wb: any, sheetName: string) => {
+    const XLSX = await import('xlsx');
+    const sheet = wb.Sheets[sheetName];
+    if (!sheet) {
+      toast.error(`La hoja "${sheetName}" no existe en el archivo.`);
+      return;
+    }
+
+    const rawGrid = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
+    if (!rawGrid || rawGrid.length === 0) {
+      toast.error(`La hoja "${sheetName}" está vacía.`);
+      setValidations([]);
+      return;
+    }
+
+    const headerRowIdx = findHeaderRowRange(rawGrid);
+    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
+      defval: '',
+      range: headerRowIdx,
+    });
+
+    if (rows.length === 0) {
+      toast.error(`La hoja "${sheetName}" no contiene filas con datos.`);
+      setValidations([]);
+      return;
+    }
+    if (rows.length > MAX_IMPORT_ROWS) {
+      toast.error(`Máximo ${MAX_IMPORT_ROWS} filas por importación (el archivo tiene ${rows.length}).`);
+      return;
+    }
+
+    const existingDnis = new Set(existingClients.map((c) => c.dniRuc.trim()));
+    const existingSupplyCodes = new Set(
+      existingSupplies.map((s) => s.codigoSuministro.trim().toUpperCase())
+    );
+    const existingMeterNums = new Set(
+      existingMeters.map((m) => m.numero.trim().toUpperCase())
+    );
+
+    const results = validateClientImportRows({
+      rawRows: rows,
+      existingDnis,
+      existingSupplies: existingSupplyCodes,
+      existingMeters: existingMeterNums,
+    });
+
+    setValidations(results);
+    setSelectedSheet(sheetName);
+  };
+
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -1107,43 +1226,25 @@ export function ClientsExcelImportModal({
       const XLSX = await import('xlsx');
       const buffer = await file.arrayBuffer();
       const wb = XLSX.read(buffer, { type: 'array' });
-      const firstSheet = wb.SheetNames[0];
-      if (!firstSheet) {
+      if (!wb.SheetNames || wb.SheetNames.length === 0) {
         toast.error('El archivo Excel no contiene hojas.');
         return;
       }
-      const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[firstSheet], {
-        defval: '',
-      });
-      if (rows.length === 0) {
-        toast.error('La hoja seleccionada no contiene filas.');
-        return;
-      }
-      if (rows.length > MAX_IMPORT_ROWS) {
-        toast.error(`Máximo ${MAX_IMPORT_ROWS} filas por importación (el archivo tiene ${rows.length}).`);
-        return;
-      }
-
-      const existingDnis = new Set(existingClients.map((c) => c.dniRuc.trim()));
-      const existingSupplyCodes = new Set(
-        existingSupplies.map((s) => s.codigoSuministro.trim().toUpperCase())
-      );
-      const existingMeterNums = new Set(
-        existingMeters.map((m) => m.numero.trim().toUpperCase())
-      );
-
-      const results = validateClientImportRows({
-        rawRows: rows,
-        existingDnis,
-        existingSupplies: existingSupplyCodes,
-        existingMeters: existingMeterNums,
-      });
 
       setFileName(file.name);
-      setValidations(results);
+      setWorkbookRef(wb);
+      setAvailableSheets(wb.SheetNames);
+
+      const targetSheet = findBestSheetName(wb.SheetNames);
+      await runValidationForSheet(wb, targetSheet);
     } catch {
       toast.error('No se pudo leer el archivo Excel. Verifique el formato (.xlsx / .xls).');
     }
+  };
+
+  const handleSheetSelect = async (sheetName: string) => {
+    if (!workbookRef) return;
+    await runValidationForSheet(workbookRef, sheetName);
   };
 
   const handleDownloadTemplate = () => {
@@ -1477,6 +1578,34 @@ export function ClientsExcelImportModal({
               </Button>
             </div>
 
+            {availableSheets.length > 1 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg bg-blue-500/10 border border-blue-500/20 text-xs text-blue-200">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold text-slate-100">Hoja a importar:</span>
+                  <select
+                    value={selectedSheet}
+                    onChange={(e) => void handleSheetSelect(e.target.value)}
+                    className="bg-slate-900 border border-slate-700 text-slate-100 rounded px-2.5 py-1 text-xs font-medium focus:ring-1 focus:ring-blue-500"
+                  >
+                    {availableSheets.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <span className="text-[11px] text-slate-400">
+                  {availableSheets.length} hojas detectadas en el libro Excel
+                </span>
+              </div>
+            )}
+
+            {selectedSheet.toLowerCase().includes('instrucc') && (
+              <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300">
+                ⚠️ Ha seleccionado la hoja de <strong>Instrucciones</strong>. Cambie la hoja activa a <strong>Clientes</strong> (o su hoja de datos) para validar e importar a sus socios.
+              </div>
+            )}
+
             <div className="p-3 rounded-lg bg-slate-900/70 border border-slate-800 text-xs text-slate-300 space-y-2">
               <p>
                 <strong className="text-slate-100">Formato del archivo:</strong> use la plantilla. Las columnas siguen el mismo
@@ -1562,8 +1691,8 @@ export function ClientsExcelImportModal({
                       </Button>
                     </div>
                     <div className="max-h-48 overflow-y-auto divide-y divide-slate-800 text-xs">
-                      {invalidRows.slice(0, 50).map((err) => (
-                        <div key={err.rowNumber} className="px-4 py-2 flex items-start gap-2.5">
+                      {invalidRows.slice(0, 50).map((err, errIdx) => (
+                        <div key={`${err.rowNumber}-${err.column || 'gen'}-${errIdx}`} className="px-4 py-2 flex items-start gap-2.5">
                           <span className="font-mono text-slate-400 shrink-0">
                             Fila {err.rowNumber}
                           </span>

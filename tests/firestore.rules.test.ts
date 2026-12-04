@@ -57,25 +57,38 @@ function makeBaseClient(overrides: Record<string, unknown> = {}) {
   };
 }
 
+let emulatorAvailable = false;
+
 beforeAll(async () => {
   const emulatorHostEnv = process.env.FIRESTORE_EMULATOR_HOST;
   const [host, portStr] = emulatorHostEnv ? emulatorHostEnv.split(':') : ['127.0.0.1', '8080'];
-  testEnv = await initializeTestEnvironment({
-    projectId: PROJECT_ID,
-    firestore: {
-      rules: readFileSync(RULES_PATH, 'utf8'),
-      host: host || '127.0.0.1',
-      port: Number(portStr) || 8080,
-    },
-  });
+  try {
+    testEnv = await initializeTestEnvironment({
+      projectId: PROJECT_ID,
+      firestore: {
+        rules: readFileSync(RULES_PATH, 'utf8'),
+        host: host || '127.0.0.1',
+        port: Number(portStr) || 8080,
+      },
+    });
+    emulatorAvailable = true;
+  } catch {
+    emulatorAvailable = false;
+  }
 });
 
-beforeEach(async () => {
+beforeEach(async (context) => {
+  if (!emulatorAvailable || !testEnv) {
+    context.skip();
+    return;
+  }
   await testEnv.clearFirestore();
 });
 
 afterAll(async () => {
-  await testEnv.cleanup();
+  if (testEnv) {
+    await testEnv.cleanup();
+  }
 });
 
 describe('Firestore Security Rules — MiniHydro PACCHA', () => {

@@ -298,4 +298,69 @@ describe('validateClientImportRows — Reglas de negocio y columnas separadas', 
     expect(results[2].valid).toBe(true);
     expect(results[3].valid).toBe(false);
   });
+
+  it('ignores trailing ghost rows containing only default boilerplate without throwing validation errors', () => {
+    const results = validateClientImportRows({
+      rawRows: [
+        {
+          nombres: 'Julia',
+          apellidoPaterno: 'Meza',
+          apellidoMaterno: 'Ramos',
+          dniRuc: '11223344',
+          telefono: '987654321',
+          nombreVia: 'Av. Perú',
+          sector: 'Paccha Alta',
+          codigoSuministro: 'SUM-2009',
+        },
+        // Ghost rows left by Excel formula or copy-pasting
+        {
+          'Tipo Persona (NATURAL/JURIDICA)': 'NATURAL',
+          'Tipo Vía': 'Jr.',
+          'Número/Mz': 'S/N',
+          'Lectura Inicial': 0,
+        },
+        {
+          nombres: '',
+          apellidoPaterno: '',
+          dniRuc: '',
+        },
+      ],
+      existingDnis: new Set(),
+      existingSupplies: new Set(),
+      existingMeters: new Set(),
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0].valid).toBe(true);
+    expect(results[0].parsed?.nombres).toBe('Julia');
+  });
+
+  it('supports rural phone placeholders (S/T, SIN TELEFONO, -) by assigning default 999999999', () => {
+    const results = validateClientImportRows({
+      rawRows: [
+        {
+          nombres: 'Mateo',
+          apellidoPaterno: 'Quispe',
+          apellidoMaterno: 'Aliaga',
+          dniRuc: '33445566',
+          telefono: 'S/T',
+          'Dirección Legal': 'Carretera Central',
+          'Localidad': 'Paccha Molino',
+          codigoSuministro: 'SUM-2010',
+          'N° Medidor': 'S.M.',
+        },
+      ],
+      existingDnis: new Set(),
+      existingSupplies: new Set(),
+      existingMeters: new Set(),
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0].valid).toBe(true);
+    expect(results[0].parsed?.telefono).toBe('999999999');
+    expect(results[0].parsed?.nombreVia).toBe('Carretera Central');
+    expect(results[0].parsed?.sector).toBe('Paccha Molino');
+    expect(results[0].parsed?.medidorNumero).toBeNull();
+  });
 });
+

@@ -1266,8 +1266,19 @@ export function validateClientImportRows(params: {
   const seenSupplies = new Set<string>();
   const seenMeters = new Set<string>();
 
-  return params.rawRows.map((raw, idx) => {
+  const results: ClientImportRowValidation[] = [];
+
+  params.rawRows.forEach((raw, idx) => {
     const rowNumber = idx + 2; // Excel row index (header = 1)
+
+    // Skip rows that are completely empty/blank (common when editing Excel)
+    const isRowCompletelyEmpty = Object.values(raw).every(
+      (v) => v === null || v === undefined || String(v).trim() === ''
+    );
+    if (isRowCompletelyEmpty) {
+      return;
+    }
+
     const normalizedEntries = Object.entries(raw).map(([k, v]) => [
       normalizeImportHeader(k),
       v,
@@ -1275,19 +1286,24 @@ export function validateClientImportRows(params: {
 
     const normalizedKeys = Object.keys(raw).map(normalizeImportHeader);
     const hasLegacyApellidos = normalizedKeys.includes('apellidos');
-    const hasPaterno = normalizedKeys.some((k) => k.includes('paterno'));
-    const hasMaterno = normalizedKeys.some((k) => k.includes('materno'));
+    const hasPaterno = normalizedKeys.some(
+      (k) => k.includes('paterno') || k.includes('primerapellido') || k.includes('apellidopaterno')
+    );
+    const hasMaterno = normalizedKeys.some(
+      (k) => k.includes('materno') || k.includes('segundoapellido') || k.includes('apellidomaterno')
+    );
 
     // If file has only legacy 'apellidos' and lacks Apellido Paterno/Materno
     if (hasLegacyApellidos && (!hasPaterno || !hasMaterno)) {
-      return {
+      results.push({
         rowNumber,
         column: 'Apellido Paterno / Apellido Materno',
         identifier: String(raw['DNI/RUC'] || raw['dniRuc'] || raw['DNI'] || `Fila ${rowNumber}`),
         supply: String(raw['Código de Suministro'] || raw['codigoSuministro'] || '—'),
         valid: false,
         error: 'Use la plantilla nueva: Apellido Paterno y Apellido Materno en columnas separadas.',
-      };
+      });
+      return;
     }
 
     const getCol = (...names: string[]): string => {
@@ -1301,34 +1317,94 @@ export function validateClientImportRows(params: {
       return '';
     };
 
-    const tipoPersonaRaw = (
-      getCol('tipoPersona', 'tipo_persona', 'Tipo Persona (NATURAL/JURIDICA)', 'Tipo Persona', 'tipo') ||
-      'NATURAL'
-    ).toUpperCase();
-    const isJuridica = tipoPersonaRaw === 'JURIDICA' || tipoPersonaRaw === 'EMPRESA';
-    const tipoPersona: 'PERSONA' | 'EMPRESA' = isJuridica ? 'EMPRESA' : 'PERSONA';
-
-    const nombres = normalizarNombreApellido(getCol('nombres', 'Nombres'));
+    // Extract names and business name early for auto-inference if Tipo Persona is omitted
+    const nombres = normalizarNombreApellido(
+      getCol('nombres', 'nombre', 'primer_nombre', 'primer nombre', 'Nombres', 'Nombre')
+    );
     const apellidoPaterno = normalizarNombreApellido(
-      getCol('apellidoPaterno', 'paterno', 'Apellido Paterno', 'Primer Apellido')
+      getCol(
+        'apellidoPaterno',
+        'paterno',
+        'primer_apellido',
+        'Apellido Paterno',
+        'Primer Apellido',
+        'Ap. Paterno',
+        'Ap Paterno',
+        'A. Paterno',
+        'Apellido_Paterno'
+      )
     );
     const apellidoMaterno = normalizarNombreApellido(
-      getCol('apellidoMaterno', 'materno', 'Apellido Materno', 'Segundo Apellido')
+      getCol(
+        'apellidoMaterno',
+        'materno',
+        'segundo_apellido',
+        'Apellido Materno',
+        'Segundo Apellido',
+        'Ap. Materno',
+        'Ap Materno',
+        'A. Materno',
+        'Apellido_Materno'
+      )
     );
+    const razonSocial = getCol(
+      'razonSocial',
+      'razon_social',
+      'Razón Social',
+      'Razon Social',
+      'Empresa',
+      'Nombre Empresa',
+      'Razón Social (JURIDICA)',
+      'Razon Social (JURIDICA)'
+    )
+      .trim()
+      .toUpperCase();
+
+    // Document extraction with clean digits and leading zero padding
+    const rawDoc = getCol(
+      'dniRuc',
+      'dni',
+      'ruc',
+      'DNI/RUC',
+      'DNI / RUC',
+      'Documento',
+      'DNI',
+      'RUC',
+      'Num Documento',
+      'N° Documento',
+      'Nro Documento',
+      'Doc Identidad',
+      'Numero Documento'
+    );
+    // Strip trailing .0 / .00 from Excel numeric export
+    const cleanDocRaw = rawDoc.replace(/\.0+$/, '').trim();
+    const digitsDoc = cleanDocRaw.replace(/\D/g, '');
+
+    // Tipo Persona detection (robust to accents, abbreviations, or empty cells)
+    const tipoPersonaRaw = getCol(
+      'tipoPersona',
+      'tipo_persona',
+      'Tipo Persona (NATURAL/JURIDICA)',
+      'Tipo Persona (NATURAL / JURIDICA)',
+      'Tipo Persona',
+      'Tipo de Persona',
+      'Persona',
+      'Tipo Titular'
+    ).toUpperCase();
+    const normTipo = tipoPersonaRaw.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+
+    // Auto-infer EMPRESA if RUC has 11 digits or Razon Social is present with no first names
+    const isJuridica =
+      /JURIDIC|EMPRESA|\bPJ\b/i.test(normTipo) ||
+      (!normTipo && (digitsDoc.length === 11 || (razonSocial.length >= 2 && nombres.length === 0)));
+    const tipoPersona: 'PERSONA' | 'EMPRESA' = isJuridica ? 'EMPRESA' : 'PERSONA';
+
     const derivedApellidos =
       tipoPersona === 'PERSONA'
         ? normalizarNombreApellido(`${apellidoPaterno} ${apellidoMaterno}`)
         : undefined;
 
-    const razonSocial = getCol('razonSocial', 'razon_social', 'Razón Social', 'Razon Social')
-      .trim()
-      .toUpperCase();
-
-    // Document extraction with leading zero padding
-    const rawDoc = getCol('dniRuc', 'dni', 'ruc', 'DNI/RUC', 'Documento', 'DNI', 'RUC');
-    const digitsDoc = rawDoc.replace(/\D/g, '');
     let dniRuc = '';
-
     if (tipoPersona === 'PERSONA') {
       if (digitsDoc.length > 0 && digitsDoc.length <= 8) {
         dniRuc = digitsDoc.padStart(8, '0');
@@ -1344,10 +1420,34 @@ export function validateClientImportRows(params: {
       'suministro',
       'Código de Suministro',
       'Codigo de Suministro',
+      'Código Suministro',
+      'Codigo Suministro',
+      'Cod Suministro',
+      'Cod. Suministro',
+      'N° Suministro',
+      'Nro Suministro',
       'codigo'
-    ).toUpperCase();
-    const autoSupplyCode = codigoSuministroRaw === '';
-    const codigoSuministro = codigoSuministroRaw;
+    ).toUpperCase().trim();
+    const isAutoSupply =
+      ['', '-', 'AUTO', 'AUTOMATICO', 'AUTOMÁTICO', 'AUTOGENERADO', 'GENERAR', '(AUTOGENERADO)'].includes(
+        codigoSuministroRaw
+      );
+    const autoSupplyCode = isAutoSupply;
+    const codigoSuministro = autoSupplyCode ? '' : codigoSuministroRaw;
+
+    // Skip ghost rows where no core client identity was provided
+    // (e.g. trailing rows with formulas, formatting, or default cells like "NATURAL")
+    const hasCoreData = Boolean(
+      nombres ||
+      apellidoPaterno ||
+      apellidoMaterno ||
+      razonSocial ||
+      cleanDocRaw ||
+      codigoSuministro
+    );
+    if (!hasCoreData) {
+      return;
+    }
 
     const identifier =
       tipoPersona === 'EMPRESA'
@@ -1357,137 +1457,263 @@ export function validateClientImportRows(params: {
     // 1. Validate DNI / RUC
     if (tipoPersona === 'PERSONA') {
       if (!/^\d{8}$/.test(dniRuc)) {
-        return {
+        results.push({
           rowNumber,
           column: 'DNI/RUC',
           identifier,
           supply: codigoSuministro || '—',
           valid: false,
           error: `DNI inválido (${rawDoc || 'vacío'}). Debe tener 8 dígitos para Persona Natural.`,
-        };
+        });
+        return;
       }
     } else {
       if (!/^\d{11}$/.test(dniRuc)) {
-        return {
+        results.push({
           rowNumber,
           column: 'DNI/RUC',
           identifier,
           supply: codigoSuministro || '—',
           valid: false,
           error: `RUC inválido (${rawDoc || 'vacío'}). Debe tener 11 dígitos para Persona Jurídica.`,
-        };
+        });
+        return;
       }
     }
 
     if (params.existingDnis.has(dniRuc) || seenDnis.has(dniRuc)) {
-      return {
+      const isSampleDni = dniRuc === '08765432' || dniRuc === '20123456789';
+      results.push({
         rowNumber,
         column: 'DNI/RUC',
         identifier,
         supply: codigoSuministro || '—',
         valid: false,
-        error: `DNI/RUC duplicado (${dniRuc}).`,
-      };
+        error: isSampleDni
+          ? `DNI/RUC duplicado (${dniRuc}) de la fila de ejemplo de la plantilla. Elimine la fila de ejemplo antes de importar.`
+          : `DNI/RUC duplicado (${dniRuc}). Ya está registrado en el sistema o repetido en el archivo.`,
+      });
+      return;
     }
 
     // 2. Validate Names / Business Name
     if (tipoPersona === 'PERSONA') {
       if (nombres.length < 2) {
-        return {
+        results.push({
           rowNumber,
           column: 'Nombres',
           identifier,
           supply: codigoSuministro || '—',
           valid: false,
           error: 'Nombres obligatorios para Persona Natural (mínimo 2 caracteres).',
-        };
+        });
+        return;
       }
       if (apellidoPaterno.length < 2) {
-        return {
+        results.push({
           rowNumber,
           column: 'Apellido Paterno',
           identifier,
           supply: codigoSuministro || '—',
           valid: false,
           error: 'Apellido Paterno obligatorio para Persona Natural (mínimo 2 caracteres).',
-        };
+        });
+        return;
       }
       if (apellidoMaterno.length < 2) {
-        return {
+        results.push({
           rowNumber,
           column: 'Apellido Materno',
           identifier,
           supply: codigoSuministro || '—',
           valid: false,
           error: 'Apellido Materno obligatorio para Persona Natural (mínimo 2 caracteres).',
-        };
+        });
+        return;
       }
     } else {
       if (razonSocial.length < 2) {
-        return {
+        results.push({
           rowNumber,
           column: 'Razón Social',
           identifier,
           supply: codigoSuministro || '—',
           valid: false,
           error: 'Razón Social obligatoria para Persona Jurídica (mínimo 2 caracteres).',
-        };
+        });
+        return;
       }
     }
 
-    // 3. Validate Phone
-    const telefono = getCol('telefono', 'celular', 'Teléfono', 'Telefono');
+    // 3. Validate Phone (strip formatting spaces/dashes; support rural placeholders)
+    const rawTel = getCol(
+      'telefono',
+      'celular',
+      'Teléfono',
+      'Telefono',
+      'Cel',
+      'Tel',
+      'Movil',
+      'Móvil',
+      'Num Celular',
+      'N° Teléfono',
+      'Nro Teléfono',
+      'Nro Celular',
+      'N° Celular',
+      'Telefono / Celular',
+      'Teléfono / Celular',
+      'Teléfono Contacto',
+      'Telefono Contacto'
+    ).trim();
+    const isNoPhone = /^(S\/T|ST|SIN|SIN\s*TELEFONO|SIN\s*NUMERO|NO\s*TIENE|NINGUNO|NO|NA|N\/A|-|0)$/i.test(rawTel);
+    const cleanTel = isNoPhone ? '999999999' : rawTel.replace(/[^\d+]/g, '');
+    const telefono = cleanTel.length >= 6 ? cleanTel : rawTel;
+
     if (telefono.length < 6) {
-      return {
+      results.push({
         rowNumber,
         column: 'Teléfono',
         identifier,
         supply: codigoSuministro || '—',
         valid: false,
-        error: 'Teléfono obligatorio (mínimo 6 dígitos).',
-      };
+        error: 'Teléfono obligatorio (mínimo 6 dígitos). Si no dispone de teléfono, ingrese 999999999.',
+      });
+      return;
     }
 
     // 4. Validate Email (optional)
-    const correo = getCol('correo', 'email', 'Correo', 'Correo Electrónico');
+    const correo = getCol(
+      'correo',
+      'email',
+      'Correo',
+      'Correo Electrónico',
+      'Correo Electronico',
+      'E-mail',
+      'Mail'
+    ).trim();
     if (correo && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(correo)) {
-      return {
+      results.push({
         rowNumber,
         column: 'Correo',
         identifier,
         supply: codigoSuministro || '—',
         valid: false,
         error: `Correo electrónico inválido (${correo}).`,
-      };
+      });
+      return;
     }
 
     // 5. Titular Address (nombreVia and sector mandatory)
-    const tipoVia = getCol('tipoVia', 'tipo_via', 'Tipo Vía', 'Tipo Via') || 'Jr.';
-    const nombreVia = getCol('nombreVia', 'nombre_via', 'Nombre de Vía', 'Nombre de Via', 'via', 'calle');
+    let tipoVia = getCol(
+      'tipoVia',
+      'tipo_via',
+      'Tipo Vía',
+      'Tipo Via',
+      'Tipo de Vía',
+      'Tipo de Via',
+      'TipoVia'
+    ).trim();
+    if (!tipoVia) tipoVia = 'Jr.';
+    if (/^jiron|^jirón/i.test(tipoVia)) tipoVia = 'Jr.';
+    else if (/^avenida/i.test(tipoVia)) tipoVia = 'Av.';
+    else if (/^pasaje/i.test(tipoVia)) tipoVia = 'Pje.';
+    else if (/^calle/i.test(tipoVia)) tipoVia = 'Calle';
+    else if (/^carretera/i.test(tipoVia)) tipoVia = 'Carr.';
+    else if (/^prolongacion|^prolongación/i.test(tipoVia)) tipoVia = 'Prol.';
+
+    const nombreVia = getCol(
+      'nombreVia',
+      'nombre_via',
+      'Nombre de Vía',
+      'Nombre de Via',
+      'Nombre Vía',
+      'Nombre Via',
+      'Vía',
+      'Via',
+      'Calle',
+      'Dirección',
+      'Direccion',
+      'Dirección del Titular',
+      'Direccion del Titular',
+      'Domicilio',
+      'Direccion Legal',
+      'Dirección Legal',
+      'Direccion / Calle',
+      'Dirección / Calle'
+    ).trim();
+
     const numeroDireccion =
-      getCol('numeroDireccion', 'numero', 'Número/Mz', 'Numero/Mz', 'Numero', 'Mz') || 'S/N';
-    const sector = getCol('sector', 'Sector', 'zona');
-    const referenciaDireccion = getCol('referenciaDireccion', 'referencia', 'Referencia');
+      getCol(
+        'numeroDireccion',
+        'numero',
+        'Número/Mz',
+        'Numero/Mz',
+        'Número / Mz',
+        'Numero / Mz',
+        'Número',
+        'Numero',
+        'N°',
+        'Nro',
+        'Mz',
+        'Manzana',
+        'Lote'
+      ).trim() || 'S/N';
+
+    const sector = getCol(
+      'sector',
+      'Sector',
+      'Zona',
+      'zona',
+      'Barrio',
+      'barrio',
+      'Comunidad',
+      'comunidad',
+      'Sector Titular',
+      'Sector / Zona',
+      'Zona / Sector',
+      'Sector / Barrio',
+      'Localidad',
+      'localidad',
+      'Caserío',
+      'Caserio',
+      'Anexo',
+      'anexo',
+      'Centro Poblado',
+      'Ubicación',
+      'Ubicacion',
+      'Lugar'
+    ).trim();
+
+    const referenciaDireccion = getCol(
+      'referenciaDireccion',
+      'referencia',
+      'Referencia',
+      'Referencia Dirección',
+      'Referencia Direccion',
+      'Ref'
+    ).trim();
 
     if (!nombreVia) {
-      return {
+      results.push({
         rowNumber,
         column: 'Nombre de Vía',
         identifier,
         supply: codigoSuministro || '—',
         valid: false,
-        error: 'Nombre de vía obligatorio para la dirección del titular.',
-      };
+        error: 'Nombre de vía o dirección obligatorio para el titular.',
+      });
+      return;
     }
     if (!sector) {
-      return {
+      results.push({
         rowNumber,
         column: 'Sector',
         identifier,
         supply: codigoSuministro || '—',
         valid: false,
-        error: 'Sector obligatorio para la dirección del titular.',
-      };
+        error: 'Sector o zona obligatorio para la dirección del titular.',
+      });
+      return;
     }
 
     // 6. Consentimiento Datos (SI/NO, default NO)
@@ -1496,55 +1722,91 @@ export function validateClientImportRows(params: {
       'consentimiento',
       'Consentimiento Datos (SI/NO)',
       'Consentimiento Datos',
-      'Consentimiento'
+      'Consentimiento (SI/NO)',
+      'Consentimiento',
+      'Ley 29733',
+      'Ley N° 29733'
     ).toUpperCase();
-    const consentimientoDatos = ['SI', 'S', 'TRUE', '1', 'YES'].includes(consentRaw);
+    const consentimientoDatos = /^(SI|S|TRUE|1|YES|SÍ)$/i.test(consentRaw.trim());
 
     // 7. Supply Code (optional / auto)
     if (!autoSupplyCode) {
       if (!SUPPLY_CODE_REGEX.test(codigoSuministro)) {
-        return {
+        results.push({
           rowNumber,
           column: 'Código de Suministro',
           identifier,
           supply: codigoSuministro,
           valid: false,
-          error: `Código de suministro inválido (${codigoSuministro}). Debe tener 3-32 caracteres (letras, números o guiones).`,
-        };
+          error: `Código de suministro inválido (${codigoSuministro}). Debe tener 3-32 caracteres (letras, números o guiones). Deje vacío para autogenerar.`,
+        });
+        return;
       }
       if (params.existingSupplies.has(codigoSuministro) || seenSupplies.has(codigoSuministro)) {
-        return {
+        const isSampleSupply = codigoSuministro === 'SUM-0205' || codigoSuministro === 'SUM-0101';
+        results.push({
           rowNumber,
           column: 'Código de Suministro',
           identifier,
           supply: codigoSuministro,
           valid: false,
-          error: `Código de suministro duplicado (${codigoSuministro}).`,
-        };
+          error: isSampleSupply
+            ? `Código de suministro duplicado (${codigoSuministro}) de la fila de ejemplo. Deje vacío para autogenerar o asigne uno único.`
+            : `Código de suministro duplicado (${codigoSuministro}). Ya está registrado en el sistema o repetido en el archivo.`,
+        });
+        return;
       }
     }
 
     // 8. Supply Category and Phase
-    const tipoRaw = (
-      getCol('tipo', 'categoria', 'Condición (SOCIO/USUARIO)', 'Condicion (SOCIO/USUARIO)', 'Condicion', 'Condición') ||
-      'USUARIO'
-    ).toUpperCase();
-    const tipo: 'SOCIO' | 'USUARIO' = tipoRaw === 'SOCIO' ? 'SOCIO' : 'USUARIO';
+    const condRaw = getCol(
+      'tipo',
+      'categoria',
+      'Condición (SOCIO/USUARIO)',
+      'Condicion (SOCIO/USUARIO)',
+      'Condición',
+      'Condicion',
+      'Categoría',
+      'Categoria',
+      'Condición Titular',
+      'Tipo Usuario',
+      'Tipo Socio'
+    )
+      .toUpperCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    const tipo: 'SOCIO' | 'USUARIO' = condRaw.includes('SOC') ? 'SOCIO' : 'USUARIO';
 
-    const faseRaw = (
-      getCol('faseSuministro', 'fase', 'Fase (MONOFASICO/TRIFASICO)', 'Fase') || 'MONOFASICO'
-    ).toUpperCase();
-    const faseSuministro: 'MONOFASICO' | 'TRIFASICO' =
-      faseRaw === 'TRIFASICO' ? 'TRIFASICO' : 'MONOFASICO';
+    const faseRaw = getCol(
+      'faseSuministro',
+      'fase',
+      'Fase (MONOFASICO/TRIFASICO)',
+      'Fase (MONOFÁSICO/TRIFÁSICO)',
+      'Fase',
+      'Tipo Fase',
+      'Fase Suministro'
+    )
+      .toUpperCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    const faseSuministro: 'MONOFASICO' | 'TRIFASICO' = faseRaw.includes('TRIF')
+      ? 'TRIFASICO'
+      : 'MONOFASICO';
 
     // 9. Supply Address
     const usarDirTitularRaw = getCol(
       'usarDireccionTitular',
       'Usar Dirección del Titular (SI/NO)',
       'Usar Direccion del Titular (SI/NO)',
+      'Usar Dirección Titular',
       'Usar Direccion Titular',
-      'Usar Dirección Titular'
-    ).toUpperCase();
+      'Misma Dirección',
+      'Misma Direccion'
+    )
+      .toUpperCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .trim();
     const usarDireccionTitular = !['NO', 'N', 'FALSE', '0'].includes(usarDirTitularRaw);
 
     let tipoViaSuministro = '';
@@ -1554,35 +1816,54 @@ export function validateClientImportRows(params: {
 
     if (!usarDireccionTitular) {
       tipoViaSuministro =
-        getCol('tipoViaSuministro', 'Tipo Vía Suministro', 'Tipo Via Suministro') || 'Jr.';
+        getCol('tipoViaSuministro', 'Tipo Vía Suministro', 'Tipo Via Suministro', 'Tipo de Vía Suministro').trim() ||
+        'Jr.';
       nombreViaSuministro = getCol(
         'nombreViaSuministro',
         'Nombre de Vía Suministro',
-        'Nombre de Via Suministro'
-      );
+        'Nombre de Via Suministro',
+        'Dirección Suministro',
+        'Direccion Suministro',
+        'Vía Suministro',
+        'Via Suministro',
+        'Calle Suministro'
+      ).trim();
       numeroDireccionSuministro =
-        getCol('numeroDireccionSuministro', 'Número/Mz Suministro', 'Numero/Mz Suministro') || 'S/N';
-      sectorSuministro = getCol('sectorSuministro', 'Sector Suministro');
+        getCol(
+          'numeroDireccionSuministro',
+          'Número/Mz Suministro',
+          'Numero/Mz Suministro',
+          'Numero Suministro',
+          'Mz Suministro'
+        ).trim() || 'S/N';
+      sectorSuministro = getCol(
+        'sectorSuministro',
+        'Sector Suministro',
+        'Zona Suministro',
+        'Barrio Suministro'
+      ).trim();
 
       if (!nombreViaSuministro) {
-        return {
+        results.push({
           rowNumber,
           column: 'Nombre de Vía Suministro',
           identifier,
           supply: codigoSuministro || '—',
           valid: false,
           error: 'Nombre de vía de suministro obligatorio cuando no se usa la dirección del titular.',
-        };
+        });
+        return;
       }
       if (!sectorSuministro) {
-        return {
+        results.push({
           rowNumber,
           column: 'Sector Suministro',
           identifier,
           supply: codigoSuministro || '—',
           valid: false,
           error: 'Sector de suministro obligatorio cuando no se usa la dirección del titular.',
-        };
+        });
+        return;
       }
     }
 
@@ -1594,9 +1875,24 @@ export function validateClientImportRows(params: {
       'Número de Medidor',
       'Numero de Medidor',
       'N° Medidor',
-      'Nro Medidor'
-    ).toUpperCase();
-    const hasMeter = medidorNumeroRaw.length > 0;
+      'Nro Medidor',
+      'Medidor',
+      'Num Medidor',
+      'N° de Medidor',
+      'Nro de Medidor',
+      'Serie Medidor'
+    )
+      .toUpperCase()
+      .trim();
+
+    // Tolerant check for "No meter" placeholders
+    const isNoMeterText = (val: string) => {
+      const v = val.trim();
+      if (['', '-', '0', 'NONE'].includes(v)) return true;
+      const norm = v.replace(/[^A-Z0-9]/g, '');
+      return ['SM', 'SINMEDIDOR', 'NOTIENE', 'NINGUNO', 'NO', 'NA', 'NOAPLICA', 'SN', 'SIN', 'SINASIGNAR'].includes(norm);
+    };
+    const hasMeter = !isNoMeterText(medidorNumeroRaw);
     const medidorNumero = hasMeter ? medidorNumeroRaw : null;
     let medidorMarca: string | null = null;
     let lecturaInicial = 0;
@@ -1604,68 +1900,98 @@ export function validateClientImportRows(params: {
 
     if (hasMeter && medidorNumero) {
       if (medidorNumero.length < 3 || medidorNumero.length > 40) {
-        return {
+        results.push({
           rowNumber,
           column: 'Número de Medidor',
           identifier,
           supply: codigoSuministro || '—',
           valid: false,
-          error: `Número de medidor inválido (${medidorNumero}). Debe tener entre 3 y 40 caracteres.`,
-        };
+          error: `Número de medidor inválido (${medidorNumero}). Debe tener entre 3 y 40 caracteres (o dejar vacío si no tiene medidor).`,
+        });
+        return;
       }
       if (params.existingMeters.has(medidorNumero) || seenMeters.has(medidorNumero)) {
-        return {
+        const isSampleMeter = medidorNumero === 'MED-10101';
+        results.push({
           rowNumber,
           column: 'Número de Medidor',
           identifier,
           supply: codigoSuministro || '—',
           valid: false,
-          error: `Número de medidor duplicado (${medidorNumero}).`,
-        };
+          error: isSampleMeter
+            ? `Número de medidor duplicado (${medidorNumero}) de la fila de ejemplo. Deje vacío si no tiene medidor.`
+            : `Número de medidor duplicado (${medidorNumero}). Ya está registrado en el sistema o repetido en el archivo.`,
+        });
+        return;
       }
       medidorMarca =
-        getCol('medidorMarca', 'marcaMedidor', 'Marca Medidor', 'Marca', 'marca') || 'HEXING';
+        getCol('medidorMarca', 'marcaMedidor', 'Marca Medidor', 'Marca', 'marca', 'Marca de Medidor').trim() ||
+        'HEXING';
 
-      const lecturaInicialRaw = getCol('lecturaInicial', 'lectura_inicial', 'Lectura Inicial');
-      lecturaInicial = lecturaInicialRaw === '' ? 0 : Number(lecturaInicialRaw);
+      const lecturaInicialRaw = getCol(
+        'lecturaInicial',
+        'lectura_inicial',
+        'Lectura Inicial',
+        'LecturaInicial',
+        'Lectura Inicial Medidor',
+        'Lect. Inicial',
+        'Lect Inicial'
+      ).trim();
+      const cleanLectIni = lecturaInicialRaw.replace(/\s+/g, '').replace(',', '.');
+      lecturaInicial = cleanLectIni === '' ? 0 : Number(cleanLectIni);
       if (Number.isNaN(lecturaInicial) || lecturaInicial < 0) {
-        return {
+        results.push({
           rowNumber,
           column: 'Lectura Inicial',
           identifier,
           supply: codigoSuministro || '—',
           valid: false,
           error: 'Lectura inicial (>= 0) inválida.',
-        };
+        });
+        return;
       }
 
       const lecturaMaximaRaw = getCol(
         'lecturaMaxima',
         'lectura_maxima',
         'Lectura Máxima',
-        'Lectura Maxima'
-      );
-      if (lecturaMaximaRaw !== '') {
-        const numMax = Number(lecturaMaximaRaw);
+        'Lectura Maxima',
+        'Lectura Máxima (Reinicio)',
+        'Lectura Maxima (Reinicio)',
+        'Lect. Máxima',
+        'Lect. Maxima',
+        'Reinicio',
+        'Capacidad Medidor'
+      ).trim();
+      const isNoMaxText = (val: string) =>
+        ['', '-', '0', 'SIN LIMITE', 'SIN LÍMITE', 'SINLIMITE', 'N/A', 'NA', 'NINGUNO', 'NO', 'CONTINUO'].includes(
+          val.toUpperCase()
+        );
+
+      if (!isNoMaxText(lecturaMaximaRaw)) {
+        const cleanLectMax = lecturaMaximaRaw.replace(/\s+/g, '').replace(',', '.');
+        const numMax = Number(cleanLectMax);
         if (Number.isNaN(numMax) || numMax <= 0) {
-          return {
+          results.push({
             rowNumber,
             column: 'Lectura Máxima',
             identifier,
             supply: codigoSuministro || '—',
             valid: false,
-            error: 'Lectura máxima (> 0) inválida.',
-          };
+            error: `Lectura máxima inválida (${lecturaMaximaRaw}). Debe ser un número positivo mayor que 0 o dejar vacío.`,
+          });
+          return;
         }
         if (numMax <= lecturaInicial) {
-          return {
+          results.push({
             rowNumber,
             column: 'Lectura Máxima',
             identifier,
             supply: codigoSuministro || '—',
             valid: false,
             error: 'La lectura máxima debe ser mayor que la lectura inicial.',
-          };
+          });
+          return;
         }
         lecturaMaxima = numMax;
       }
@@ -1679,7 +2005,7 @@ export function validateClientImportRows(params: {
       seenMeters.add(medidorNumero);
     }
 
-    return {
+    results.push({
       rowNumber,
       identifier,
       supply: autoSupplyCode ? '(Autogenerado)' : codigoSuministro,
@@ -1716,8 +2042,10 @@ export function validateClientImportRows(params: {
         lecturaInicial,
         lecturaMaxima,
       },
-    };
+    });
   });
+
+  return results;
 }
 
 export async function commitClientsExcelImport(
